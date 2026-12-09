@@ -359,6 +359,10 @@ static inline int mfc_do_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t 
     if (dmastat && __builtin_expect((++st->n_ops & 0x3FFFu) == 0, 0)) spu_dmastat_flush();
     return 0;
 }
+#if defined(PS3CAP)   /* capture build: the body below becomes the _cap_impl, wrapped after it */
+#  include "spu_capture_glue.h"
+#  define mfc_do_transfer mfc_do_transfer_cap_impl
+#endif
 static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                                    uint32_t size, uint32_t cmd)
 {
@@ -952,6 +956,17 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
 
     return 0;
 }
+
+#if defined(PS3CAP)
+#  undef mfc_do_transfer
+/* capture build: every single DMA (and every list element) passes here, so a job capture sees all of its
+ * guest-memory traffic and a replay can serve it from the capture (spu_capture_glue.c). */
+static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea, uint32_t size, uint32_t cmd)
+{
+    if (__builtin_expect(g_ps3cap_spu_hot, 0)) return ps3cap_spu_dma(spu, lsa, ea, size, cmd, mfc_do_transfer_cap_impl);
+    return mfc_do_transfer_cap_impl(spu, lsa, ea, size, cmd);
+}
+#endif
 
 /*
  * Execute a DMA list command (scatter/gather).

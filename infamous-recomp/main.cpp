@@ -888,6 +888,11 @@ static void configure_stdout_buffering(void)
         setvbuf(stdout, stdout_buffer, _IOFBF, sizeof stdout_buffer);
     }
 }
+#if defined(PS3CAP)   /* capture build (PORT_CAPTURE=ON): ps3recomp/runtime/spu/spu_capture_glue.c */
+extern "C" void ps3cap_init(void);
+extern "C" int  ps3cap_replay_requested(void);
+extern "C" int  ps3cap_replay_main(void);
+#endif
 int main(int argc, char** argv)
 {
 #ifdef _WIN32
@@ -1019,6 +1024,12 @@ int main(int argc, char** argv)
     printf("\n[boot] dispatching entry OPD 0x%08X (stack top 0x%08X)\n\n",
            entry, STACK_TOP);
 
+#if defined(PS3CAP)
+    /* PS3CAP_REPLAY=<capture or folder>: run captured SPU jobs through this build's SPU code and exit,
+     * before any guest code runs (the lifted SPU images registered themselves from constructors). */
+    if (ps3cap_replay_requested()) return ps3cap_replay_main();
+    ps3cap_init();
+#endif
     int rc = ppu_run(entry, STACK_TOP);
     printf("\n[boot] ppu_run returned %d (entry function unwound)\n", rc);
 

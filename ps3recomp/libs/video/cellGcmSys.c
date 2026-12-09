@@ -92,6 +92,12 @@ static u32  s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
  * while it's blocked in the FIFO-wrap recycle callback -- would show a
  * clear+few-draws frame as a visible flicker). */
 static volatile u32 s_flip_request_count = 0;
+#if defined(PS3CAP)   /* capture build: PS3CAP_MEMSNAP=<flip> guest-memory snapshots (runtime/spu/spu_capture_glue.c) */
+#  include "../../runtime/spu/spu_capture_glue.h"
+#  define PS3CAP_FLIP_HOOK() ps3cap_on_flip(s_flip_request_count)
+#else
+#  define PS3CAP_FLIP_HOOK() ((void)0)
+#endif
 
 u32 cellGcm_flip_request_count(void)
 {
@@ -1852,7 +1858,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 s_current_display_buffer_id = w & 7u;
                 if (s_display_buffer_set[w & 7u]) g_gcm_fifo_flip_off = s_display_buffers[w & 7u].offset;   /* v62 */
                 s_flip_pending = 1;
-                s_flip_request_count++;
+                s_flip_request_count++; PS3CAP_FLIP_HOOK();
             } else {
                 cellGcmSetFlipCommand(w & 0xFFu);
             }
@@ -2903,7 +2909,7 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
     if (!in_fifo) {
         s_current_display_buffer_id = bufferId;
         s_flip_pending = 1;   /* ticker: present BEFORE the next drain */
-        s_flip_request_count++;
+        s_flip_request_count++; PS3CAP_FLIP_HOOK();
     }
     /* Flip requested but not yet shown: a subsequent cellGcmSetWaitFlip blocks
      * until the present thread's cellGcmTickFlip marks it done (vsync). */
@@ -3007,7 +3013,7 @@ s32 cellGcmSetPrepareFlip(void* ctx, u32 bufferId)
 
     s_current_display_buffer_id = bufferId;
     s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
-    s_flip_request_count++;
+    s_flip_request_count++; PS3CAP_FLIP_HOOK();
     s_last_flip_time = get_timestamp_ns();
 
     /* Invoke the guest flip handler via OPD resolution -- s_flip_handler holds

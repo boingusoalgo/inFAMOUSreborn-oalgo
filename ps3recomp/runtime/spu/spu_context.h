@@ -957,7 +957,17 @@ static inline __attribute__((always_inline)) void spu_drain_call_inl(spu_context
     }
     (spu_drain_call)(ctx, return_pc);
 }
-#  define spu_drain_call(c, r) spu_drain_call_inl((c), (r))
+#  if defined(PS3CAP)
+/* capture build: a job ends when the policy module's call bracket drains back to its return pc
+ * (spu_capture_glue.c). Every call site uses spu_drain_call as a statement. */
+extern volatile int g_ps3cap_on;
+void ps3cap_spu_after_drain(spu_context* ctx, uint32_t return_pc);
+#    define spu_drain_call(c, r) do { spu_context* _cap_c = (c); const uint32_t _cap_r = (r); \
+         spu_drain_call_inl(_cap_c, _cap_r); \
+         if (__builtin_expect(g_ps3cap_on, 0)) ps3cap_spu_after_drain(_cap_c, _cap_r); } while (0)
+#  else
+#    define spu_drain_call(c, r) spu_drain_call_inl((c), (r))
+#  endif
 #endif
 /* SPU_PCHIST=1: bucket SPU execution by the GPU module's own symbols.
  *
