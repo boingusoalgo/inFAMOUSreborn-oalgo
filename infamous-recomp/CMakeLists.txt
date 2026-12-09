@@ -492,6 +492,7 @@ set(PORT_GAME_SOURCES
     main.cpp
     stubs.cpp
     trainer.cpp      # F10 in-game trainer (trainer.h)
+    trainer_keys.c   # its F7 / F9 position keys
 )
 
 add_executable(${PROJECT_NAME}

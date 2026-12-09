@@ -20,10 +20,19 @@ The game keeps one manual save (`BLES00000_INFAMOUS_1`) and one autosave (`BLES0
 subtitle "(Autosave) ...") and at boot resumes from the first save in the list it is given. Keep a
 copy of the save folder per scene and the runner uses it:
 
-1. Get to the scene's start and save from the pause menu (overwrite is fine).
-2. Close the game, then copy `infamous-recomp\gamedata\dev_hdd0\home\00000001\savedata` from the
-   install to `bench-saves\<scene>` in the install (e.g. `bench-saves\city\`).
-3. Repeat for the next scene.
+1. Get to the scene's start, face the way the run starts, and press **F7** (trainer: Save Position).
+   It writes `infamous-recomp\trainer-position.txt`.
+2. Save from the pause menu (overwrite is fine).
+3. Close the game, then copy `infamous-recomp\gamedata\dev_hdd0\home\00000001\savedata` from the
+   install to `bench-saves\<scene>` in the install (e.g. `bench-saves\city\`), and copy
+   `infamous-recomp\trainer-position.txt` to `bench-saves\<scene>\position.txt`.
+4. Repeat for the next scene.
+
+The game does not save where Cole stands: every load starts at the same spawn point. During a run,
+after the save has loaded press **F9** (Restore Position): Cole is put back on the saved spot and held
+there for 3 seconds while the area streams in. Then press Enter in the runner. The game log shows
+`[TRAINER] restore position: 60 frames after release Cole is N cm from the saved spot`; a small N
+means it held. Both keys are also on the F10 trainer page under Movement.
 
 `run_bench.ps1 -Scene city` then starts every run from a fresh copy of `bench-saves\city` (through
 `SAVEDATA_ROOT`), so autosaves during a run change nothing and your own save is never touched. It

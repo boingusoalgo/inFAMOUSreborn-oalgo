@@ -162,6 +162,13 @@ try {
       $runSave = Join-Path $dir "savedata"
       Copy-Item -Recurse -Force $SaveDir $runSave
       $envs["SAVEDATA_ROOT"] = $runSave
+      # The scene's start spot (trainer F7 writes it, F9 puts Cole back there): the game itself
+      # always spawns at the same point after a load.
+      $envs.Remove("TRAINER_POS_FILE")
+      foreach ($pn in @("position.txt", "trainer-position.txt")) {
+        $pf = Join-Path $runSave $pn
+        if (Test-Path $pf) { $envs["TRAINER_POS_FILE"] = $pf; break }
+      }
     }
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -179,7 +186,11 @@ try {
       Write-Host "Waiting $BootSeconds s for the game to reach the scene..."
       Start-Sleep -Seconds $BootSeconds
     } else {
-      Write-Host "Load the '$Scene' save, get to the start position, then press Enter here (Alt+Tab back)."
+      if ($envs.Contains("TRAINER_POS_FILE")) {
+        Write-Host "Load the '$Scene' save, press F9 in the game (Cole goes to the scene's start), wait 3 s, then press Enter here (Alt+Tab back)."
+      } else {
+        Write-Host "Load the '$Scene' save, get to the start position, then press Enter here (Alt+Tab back)."
+      }
       [void](Read-Host)
     }
     $tMeasure = Get-Date
@@ -201,6 +212,7 @@ try {
       started = $tStart.ToString("s"); measure_started = $tMeasure.ToString("s")
       game_exited_early = $crashed
       profile_env = $profEnv; sysinfo = (Split-Path -Leaf $sysPath); save_dir = $SaveDir; save_name = $SaveName
+      position_file = $(if ($envs.Contains("TRAINER_POS_FILE")) { $envs["TRAINER_POS_FILE"] } else { "" })
     }
     $run | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $dir "run.json") -Encoding UTF8
     if ($crashed) { Write-Warning "The game closed before the end of the run; the result may be incomplete." }

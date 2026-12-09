@@ -785,10 +785,131 @@ int kill_matching(int which)
     return killed;
 }
 
+/* ---- Save / Restore Position (F7 / F9, and the two Movement rows) -------------------------------------------------
+ * inFamous saves progress, not where Cole stands: every load starts at the same spawn point.  For the bench scenes the
+ * spot is kept here instead: quaternion (obj+0x80), position (+0x90), the rotation rows of the world matrix (+0xB0..+0xDF)
+ * and its translation (+0xE0), written the same way the stand-in is placed (standin_place), plus the physics copy of
+ * the position (+0x220) when it mirrors the transform.  Restoring holds him there for kPinTicks frames with zero
+ * velocity, so the destination can stream in under him before the game moves him again, then logs whether he stayed.
+ * File (TRAINER_POS_FILE, default trainer-position.txt in the game folder), one line:
+ *   inFamous-position v1 qx qy qz qw x y z r00 r01 r02 r03 r10 ... r23 */
+constexpr int kPinTicks = 90, kCheckTicks = 60;
+struct SavedPos { float q[4], p[3], r[12]; };
+std::atomic<int> g_req_pos_save{0}, g_req_pos_restore{0};
+std::atomic<int> g_res_pos{0};        std::atomic<long long> g_res_pos_ms{0};   /* 1 saved, 2 restored, <0 failed */
+std::atomic<int> g_pos_have{-1};      /* -1 = file not read yet, 0 = none, 1 = have one */
+SavedPos s_pos_mem;
+int s_pin_left = 0, s_check_left = 0;
+
+const char* pos_file()
+{
+    const char* e = std::getenv("TRAINER_POS_FILE");
+    return (e && *e) ? e : "trainer-position.txt";
+}
+
+bool pos_load(SavedPos& sp)
+{
+    FILE* f = std::fopen(pos_file(), "r");
+    if (!f) return false;
+    char tag[32] = "";
+    bool ok = std::fscanf(f, "%31s", tag) == 1 && std::strcmp(tag, "inFamous-position") == 0 && std::fscanf(f, "%31s", tag) == 1;
+    float* v[19]; int k = 0;
+    for (int i = 0; i < 4; ++i) v[k++] = &sp.q[i];
+    for (int i = 0; i < 3; ++i) v[k++] = &sp.p[i];
+    for (int i = 0; i < 12; ++i) v[k++] = &sp.r[i];
+    for (int i = 0; ok && i < 19; ++i) ok = std::fscanf(f, "%f", v[i]) == 1 && std::isfinite(*v[i]);
+    std::fclose(f);
+    return ok;
+}
+
+bool pos_have()
+{
+    int h = g_pos_have.load();
+    if (h < 0) { SavedPos t; h = pos_load(t) ? 1 : 0; if (h) s_pos_mem = t; g_pos_have.store(h); }
+    return h == 1;
+}
+
+void pos_save(uint32_t cole)
+{
+    SavedPos sp;
+    for (int i = 0; i < 4; ++i)  sp.q[i] = rdf(cole + kOffQuat + 4u * i);
+    for (int i = 0; i < 3; ++i)  sp.p[i] = rdf(cole + kOffPos + 4u * i);
+    for (int i = 0; i < 12; ++i) sp.r[i] = rdf(cole + kOffMtx + 4u * i);
+    FILE* f = std::fopen(pos_file(), "w");
+    if (!f) {
+        std::fprintf(stderr, "[TRAINER] save position: cannot write %s\n", pos_file());
+        g_res_pos.store(-2); g_res_pos_ms.store(now_ms()); return;
+    }
+    std::fprintf(f, "inFamous-position v1");
+    for (float x : sp.q) std::fprintf(f, " %.9g", x);
+    for (float x : sp.p) std::fprintf(f, " %.9g", x);
+    for (float x : sp.r) std::fprintf(f, " %.9g", x);
+    std::fprintf(f, "\n");
+    std::fclose(f);
+    s_pos_mem = sp; g_pos_have.store(1);
+    std::fprintf(stderr, "[TRAINER] position saved to %s: %.1f %.1f %.1f\n", pos_file(), sp.p[0], sp.p[1], sp.p[2]);
+    g_res_pos.store(1); g_res_pos_ms.store(now_ms());
+}
+
+void pos_write(uint32_t cole, const SavedPos& sp)
+{
+    const float ox = rdf(cole + kOffPos), oy = rdf(cole + kOffPos + 4), oz = rdf(cole + kOffPos + 8);
+    const bool mirror = std::fabs(rdf(cole + kOffPhysPos) - ox) < 100.0f && std::fabs(rdf(cole + kOffPhysPos + 4) - oy) < 100.0f &&
+                        std::fabs(rdf(cole + kOffPhysPos + 8) - oz) < 100.0f && rdf(cole + kOffPhysPos + 12) == 1.0f;
+    for (int i = 0; i < 4; ++i)  wrf(cole + kOffQuat + 4u * i, sp.q[i]);
+    for (int i = 0; i < 12; ++i) wrf(cole + kOffMtx + 4u * i, sp.r[i]);
+    for (int i = 0; i < 3; ++i) {
+        wrf(cole + kOffPos + 4u * i, sp.p[i]); wrf(cole + kOffMtxT + 4u * i, sp.p[i]);
+        if (mirror) wrf(cole + kOffPhysPos + 4u * i, sp.p[i]);
+    }
+    const uint32_t c = vm_read32(cole + kOffMoveComp);
+    if (heap_ptr(c) && vm_read32(c + kMoveOwner) == cole)
+        for (int i = 0; i < 3; ++i) wrf(c + kMoveVel + 4u * i, 0.0f);
+}
+
+void pos_tick(uint32_t cole)
+{
+    /* keys: one action per press */
+    static int s_k7 = 0, s_k9 = 0;
+    const int k7 = infamous_trainer_key_down(TRAINER_KEY_SAVE_POS), k9 = infamous_trainer_key_down(TRAINER_KEY_RESTORE_POS);
+    if (k7 && !s_k7) g_req_pos_save.store(1);
+    if (k9 && !s_k9) g_req_pos_restore.store(1);
+    s_k7 = k7; s_k9 = k9;
+
+    if (g_req_pos_save.exchange(0)) {
+        if (cole) pos_save(cole);
+        else { g_res_pos.store(-1); g_res_pos_ms.store(now_ms()); }
+    }
+    if (g_req_pos_restore.exchange(0)) {
+        if (!cole) { g_res_pos.store(-1); g_res_pos_ms.store(now_ms()); }
+        else if (!pos_have()) {
+            std::fprintf(stderr, "[TRAINER] restore position: no saved position in %s\n", pos_file());
+            g_res_pos.store(-3); g_res_pos_ms.store(now_ms());
+        } else {
+            std::fprintf(stderr, "[TRAINER] restore position from %.1f %.1f %.1f to %.1f %.1f %.1f (holding %d frames)\n",
+                         rdf(cole + kOffPos), rdf(cole + kOffPos + 4), rdf(cole + kOffPos + 8),
+                         s_pos_mem.p[0], s_pos_mem.p[1], s_pos_mem.p[2], kPinTicks);
+            s_pin_left = kPinTicks; s_check_left = 0;
+            g_res_pos.store(2); g_res_pos_ms.store(now_ms());
+        }
+    }
+    if (s_pin_left > 0) {
+        if (!cole) { s_pin_left = 0; return; }
+        pos_write(cole, s_pos_mem);
+        if (--s_pin_left == 0) s_check_left = kCheckTicks;
+    } else if (s_check_left > 0 && --s_check_left == 0 && cole) {
+        const float dx = rdf(cole + kOffPos) - s_pos_mem.p[0], dy = rdf(cole + kOffPos + 4) - s_pos_mem.p[1],
+                    dz = rdf(cole + kOffPos + 8) - s_pos_mem.p[2];
+        std::fprintf(stderr, "[TRAINER] restore position: %d frames after release Cole is %.0f cm from the saved spot\n",
+                     kCheckTicks, std::sqrt(dx * dx + dy * dy + dz * dz));
+    }
+}
+
 void trainer_tick(void)
 {
     if (!vm_base) return;
     const uint32_t obj = player_object();
+    pos_tick(obj);
 
     /* Max health multiplier.  s_base = the game's own max.  If the game changes max while we hold it: a LOWER value
      * means it set max outright (respawn / recompute) -> that is the new base; a HIGHER value means it added to ours
@@ -901,7 +1022,7 @@ void trainer_tick(void)
 /* ---- rows ----------------------------------------------------------------------------------------------------- */
 enum Row {
     R_H_PLAYER, R_GOD, R_REFILL, R_MAXHP, R_ENERGY,
-    R_H_MOVE, R_JUMP, R_SPEED, R_TELEPORT,
+    R_H_MOVE, R_JUMP, R_SPEED, R_SAVE_POS, R_RESTORE_POS, R_TELEPORT,
     R_H_PROGRESS, R_XP, R_KARMA_GOOD, R_KARMA_EVIL,
     R_H_LOOK, R_MODEL, R_HIDE_COLE,
     R_H_WORLD, R_KILL_ENEMIES, R_KILL_CIVILIANS,
@@ -938,6 +1059,15 @@ int api_row(int i, uiov_trainer_row* o)
     case R_H_MOVE:     set(o, UIOV_TR_HEADER, "Movement"); return 1;
     case R_JUMP:       set(o, UIOV_TR_LOCKED, "Super Jump", kLocked); return 1;
     case R_SPEED:      { const int k = g_speed.load(); set(o, UIOV_TR_CHOICE, "Super Speed", kSpeedName[k], k != 0); return 1; }
+    case R_SAVE_POS:
+        if (recent(g_res_pos_ms) && g_res_pos.load() == 1) set(o, UIOV_TR_ACTION, "Save Position (F7)", "saved");
+        else if (recent(g_res_pos_ms) && g_res_pos.load() == -2) set(o, UIOV_TR_ACTION, "Save Position (F7)", "cannot write file");
+        else set(o, UIOV_TR_ACTION, "Save Position (F7)");
+        return 1;
+    case R_RESTORE_POS: {
+        const int r = recent(g_res_pos_ms) ? g_res_pos.load() : 0;
+        set(o, UIOV_TR_ACTION, "Restore Position (F9)", r == 2 ? "restored" : r == -3 ? "nothing saved" : r == -1 ? "Cole not loaded" : "");
+        return 1; }
     case R_TELEPORT:   set(o, UIOV_TR_LOCKED, "Teleport to Waypoint", kLocked); return 1;
     case R_H_PROGRESS: set(o, UIOV_TR_HEADER, "Progression"); return 1;
     case R_XP:
@@ -1005,6 +1135,8 @@ void api_change(int i, int dir)
         std::fprintf(stderr, "[TRAINER] hide Cole %s\n", v ? "ON" : "OFF");
         break; }
     case R_REFILL:         if (dir == 0) g_req_refill.store(1); break;
+    case R_SAVE_POS:       if (dir == 0) g_req_pos_save.store(1); break;
+    case R_RESTORE_POS:    if (dir == 0) g_req_pos_restore.store(1); break;
     case R_XP:             if (dir == 0) g_req_xp.fetch_add(1); break;
     case R_KARMA_GOOD:     if (dir == 0) g_req_karma.fetch_add(1); break;
     case R_KARMA_EVIL:     if (dir == 0) g_req_karma.fetch_sub(1); break;
