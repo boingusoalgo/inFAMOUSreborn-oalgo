@@ -867,6 +867,33 @@ void pos_write(uint32_t cole, const SavedPos& sp)
         for (int i = 0; i < 3; ++i) wrf(c + kMoveVel + 4u * i, 0.0f);
 }
 
+/* TRAINER_POS_AUTO=<frames> (unattended bench runs, harness/bench/run_bench.ps1 -Unattended): restore the saved
+ * position by itself, without F9 and without the window needing focus.  Once Cole has been loaded for <frames> frames
+ * in a row it restores once; if the check 60 frames after the release finds him more than kAutoTolCm away (the load
+ * moved him again), it restores again, up to kAutoTries times.  0 or unset = off. */
+constexpr int kAutoTries = 3; constexpr float kAutoTolCm = 150.0f;
+int s_auto_wait = -1, s_auto_seen = 0, s_auto_done = 0;
+bool s_auto_check = false;   /* an auto restore is pinning or waiting for its check */
+
+void pos_auto_tick(uint32_t cole)
+{
+    if (s_auto_wait < 0) {
+        const char* e = std::getenv("TRAINER_POS_AUTO");
+        s_auto_wait = (e && *e) ? std::atoi(e) : 0;
+        if (s_auto_wait < 0) s_auto_wait = 0;
+        if (s_auto_wait > 0)
+            std::fprintf(stderr, "[TRAINER] auto restore position: on, %d frames after Cole loads (%s)\n", s_auto_wait, pos_file());
+    }
+    if (s_auto_wait == 0 || s_auto_done >= kAutoTries) return;
+    if (s_pin_left > 0 || s_check_left > 0) return;
+    s_auto_check = false;   /* its check finished (or was lost when Cole unloaded): free for another try */
+    if (!cole) { s_auto_seen = 0; return; }
+    if (++s_auto_seen < s_auto_wait) return;
+    s_auto_seen = 0; ++s_auto_done; s_auto_check = true;
+    std::fprintf(stderr, "[TRAINER] auto restore position: try %d of %d\n", s_auto_done, kAutoTries);
+    g_req_pos_restore.store(1);
+}
+
 void pos_tick(uint32_t cole)
 {
     /* keys: one action per press */
@@ -875,6 +902,7 @@ void pos_tick(uint32_t cole)
     if (k7 && !s_k7) g_req_pos_save.store(1);
     if (k9 && !s_k9) g_req_pos_restore.store(1);
     s_k7 = k7; s_k9 = k9;
+    pos_auto_tick(cole);
 
     if (g_req_pos_save.exchange(0)) {
         if (cole) pos_save(cole);
@@ -885,6 +913,7 @@ void pos_tick(uint32_t cole)
         else if (!pos_have()) {
             std::fprintf(stderr, "[TRAINER] restore position: no saved position in %s\n", pos_file());
             g_res_pos.store(-3); g_res_pos_ms.store(now_ms());
+            s_auto_done = kAutoTries;   /* nothing to restore: auto restore stops trying */
         } else {
             std::fprintf(stderr, "[TRAINER] restore position from %.1f %.1f %.1f to %.1f %.1f %.1f (holding %d frames)\n",
                          rdf(cole + kOffPos), rdf(cole + kOffPos + 4), rdf(cole + kOffPos + 8),
@@ -900,8 +929,13 @@ void pos_tick(uint32_t cole)
     } else if (s_check_left > 0 && --s_check_left == 0 && cole) {
         const float dx = rdf(cole + kOffPos) - s_pos_mem.p[0], dy = rdf(cole + kOffPos + 4) - s_pos_mem.p[1],
                     dz = rdf(cole + kOffPos + 8) - s_pos_mem.p[2];
+        const float cm = std::sqrt(dx * dx + dy * dy + dz * dz);
         std::fprintf(stderr, "[TRAINER] restore position: %d frames after release Cole is %.0f cm from the saved spot\n",
-                     kCheckTicks, std::sqrt(dx * dx + dy * dy + dz * dz));
+                     kCheckTicks, cm);
+        if (s_auto_check) {
+            if (cm <= kAutoTolCm) { s_auto_done = kAutoTries; std::fprintf(stderr, "[TRAINER] auto restore position: done\n"); }
+            else if (s_auto_done >= kAutoTries) std::fprintf(stderr, "[TRAINER] auto restore position: gave up\n");
+        }
     }
 }
 

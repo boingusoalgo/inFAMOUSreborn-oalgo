@@ -1,0 +1,5 @@
+# Fight: talk to the quest giver (TRIANGLE) until the combat music starts.
+press=0x1000
+until=combat\d*_loop
+every=4
+timeout=90

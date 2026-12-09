@@ -52,6 +52,27 @@ compared with other breakdown runs.
 
 `-Affinity <hex mask>` limits the game to some CPUs (the plan's 4, 6 and 8 CPU runs, e.g. `0xF`, `0x3F`, `0xFF`).
 
+### Unattended: every scene, nobody at the PC
+
+```bat
+powershell -ExecutionPolicy Bypass -File harness\bench\run_bench_all.ps1 -Label new -Exe infamous-recomp\build-new\inFamousRecomp.exe -CompareTo old
+```
+
+This runs `run_bench.ps1 -Unattended` for each scene (`-Scenes city,fight,idle`, `-Repeat 3`, add
+`-Breakdown` for one breakdown run per scene). Per run it answers the boot dialog through `PAD_FILE`,
+waits until Cole is back on the scene's start spot, then warms up, measures and closes the game. A
+build with this branch's trainer restores the spot by itself (`TRAINER_POS_AUTO`, no focus needed);
+an older build gets F9 pressed in its window, which briefly takes the focus. A run that does not
+reach the scene in `-ReadyTimeout` s (300), whose log stops for `-HangSeconds` (60) or whose game
+exits early is closed and tried again (`-Retries`, 2); its folder stays as `*_failedN_r*` with the
+reason in `run.json`. The PC is kept awake meanwhile. A run takes about 3 minutes, so the default
+batch takes about half an hour. The report is `bench-results\batch_<date>_<label>.md`, with the
+budget table per scene and, with `-CompareTo`, the table against the newest runs of that label.
+The exit code is 0 only if every run completed, so a scheduled task can tell.
+
+Leave the PC alone while it runs: the game window and the F9 fallback use the desktop, and other
+load on the PC shows up in the numbers.
+
 The table, for one set or old against new:
 
 ```bat

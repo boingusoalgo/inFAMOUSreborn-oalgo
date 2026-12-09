@@ -34,6 +34,12 @@ there for 3 seconds while the area streams in. Then press Enter in the runner. T
 `[TRAINER] restore position: 60 frames after release Cole is N cm from the saved spot`; a small N
 means it held. Both keys are also on the F10 trainer page under Movement.
 
+With `-Unattended` (and `run_bench_all.ps1`) nobody presses anything: the runner sets
+`TRAINER_POS_AUTO=240`, so once Cole has been loaded for 240 frames the trainer restores the spot
+itself, checks it 60 frames after the release and tries again (up to 3 times) when he is more than
+1.5 m off. The log shows `[TRAINER] auto restore position: done` when it held. Builds from before
+this option get F9 pressed in the game window by the runner instead.
+
 `run_bench.ps1 -Scene city` then starts every run from a fresh copy of `bench-saves\city` (through
 `SAVEDATA_ROOT`), so autosaves during a run change nothing and your own save is never touched. It
 also loads the manual save, not the autosave: it picks the newest save in the folder whose subtitle

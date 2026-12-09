@@ -13,6 +13,14 @@
   no frame cap, no frame generation and -ResScale for the run and put back afterwards.
   Results: <Out>\<date>_<label>_<scene>_r<N>\ with game.err.log, run.json, settings.ini, run.parsed.json,
   and sysinfo.json once per session. Then: python harness\bench\budget.py --a <those folders>
+
+  -Unattended: nobody at the PC. The script answers the boot dialog itself (PAD_FILE), the game puts
+  Cole on the scene's start spot by itself (TRAINER_POS_AUTO; with an older build that lacks it, the
+  script presses F9 in the game window instead), and the warm-up starts once the log shows he held
+  there. A game that does not reach the scene within -ReadyTimeout seconds, stops logging for
+  -HangSeconds, or exits early is closed and the run is tried again (-Retries). The PC is kept awake
+  for the session. Failed tries keep their folder, renamed *_failedN, with the reason in run.json.
+  run_bench_all.ps1 runs every scene this way in one go.
 #>
 [CmdletBinding()]
 param(
@@ -31,7 +39,13 @@ param(
   [string]$Python = "python",
   [string]$Exe = "",
   [string]$SaveDir = "",  # a copy of the savedata folder for this scene (default: <install>\bench-saves\<Scene> if it exists)
-  [string]$SaveName = ""  # the save folder in it to load (default: the newest one that is not an autosave)
+  [string]$SaveName = "", # the save folder in it to load (default: the newest one that is not an autosave)
+  [switch]$Unattended,
+  [int]$ReadyTimeout = 300,     # -Unattended: seconds from launch until Cole must be on the start spot
+  [int]$HangSeconds = 60,       # -Unattended: no new log output for this long = the game hung
+  [int]$Retries = 2,            # -Unattended: extra tries for a run that failed
+  [int]$AutoRestoreFrames = 240, # -Unattended: frames Cole must be loaded before the position is restored
+  [int]$Screenshots = 0          # every this many seconds of warm-up and measuring, save a picture of the screen (shots\)
 )
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -53,6 +67,7 @@ if ($Python -eq "python") {
 }
 if (-not $Out) { $Out = Join-Path $repo "bench-results" }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
+$Out = (Resolve-Path $Out).Path   # absolute: the game runs in another folder
 
 function Resolve-InstallPath([string]$p) {
   if ([System.IO.Path]::IsPathRooted($p)) { return $p }
@@ -60,6 +75,8 @@ function Resolve-InstallPath([string]$p) {
 }
 
 # ---- launch.txt: exe, cwd, args, env (same rules as the launcher, installer/src/bin/infamous-launch.rs) ---
+# PowerShell names ignore case: $exe below is the -Exe parameter, so keep what was passed first.
+$exeOverride = $Exe
 $exe = $null; $cwd = $Install; $args_ = @(); $envs = [ordered]@{}
 foreach ($line in Get-Content (Join-Path $Install "installer\launch.txt")) {
   $l = $line.TrimEnd()
@@ -73,7 +90,7 @@ foreach ($line in Get-Content (Join-Path $Install "installer\launch.txt")) {
     "env" { $j = $v.IndexOf("="); if ($j -gt 0) { $envs[$v.Substring(0, $j)] = $v.Substring($j + 1) } }
   }
 }
-if ($Exe) { $exe = (Resolve-Path $Exe).Path }   # e.g. the capture build: infamous-recomp\build-capture\inFamousRecomp.exe
+if ($exeOverride) { $exe = (Resolve-Path $exeOverride).Path }   # e.g. the capture build: infamous-recomp\build-capture\inFamousRecomp.exe
 if (-not $exe -or -not (Test-Path $exe)) { throw "launch.txt names no game executable, or it is missing: $exe" }
 
 # ---- profile ---------------------------------------------------------------------------------
@@ -155,12 +172,186 @@ try {
   Write-Host "PC: $($sys.cpu), $($sys.logical) threads, $($sys.ram_gb) GB, GPU $(($sys.gpus | ForEach-Object { $_.name }) -join ', ')"
 } catch { Write-Warning "Could not read the PC description: $_" }
 
+# ---- unattended helpers ---------------------------------------------------------------------------
+if ($Unattended) {
+  Add-Type -Namespace BenchNative -Name U -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h);
+[DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int cmd);
+[DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr h);
+[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra);
+'@
+  # Keep the PC and the display awake for the session (no sleep, no screen lock from idling).
+  [void][BenchNative.U]::SetThreadExecutionState([uint32]2147483651)   # ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+}
+
+# Reads what the game appended to its log since the last call (the game keeps the file open).
+function Read-LogTail($state) {
+  if (-not (Test-Path $state.path)) { return "" }
+  try {
+    $fs = [System.IO.File]::Open($state.path, "Open", "Read", "ReadWrite, Delete")
+    try {
+      if ($fs.Length -le $state.pos) { return "" }
+      [void]$fs.Seek($state.pos, "Begin")
+      $buf = New-Object byte[] ($fs.Length - $state.pos)
+      $n = $fs.Read($buf, 0, $buf.Length)
+      $state.pos += $n; $state.lastGrowth = Get-Date
+      $text = $state.carry + [System.Text.Encoding]::UTF8.GetString($buf, 0, $n)
+      $cut = $text.LastIndexOf("`n")
+      if ($cut -lt 0) { $state.carry = $text; return "" }
+      $state.carry = $text.Substring($cut + 1)
+      return $text.Substring(0, $cut + 1)
+    } finally { $fs.Dispose() }
+  } catch { return "" }
+}
+
+# The game itself (inFamousRecomp.exe), a child of the cmd.exe that redirects its logs.
+function Get-GameProcess([int]$cmdPid) {
+  $c = Get-CimInstance Win32_Process -Filter "ParentProcessId=$cmdPid" -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($c) { return Get-Process -Id $c.ProcessId -ErrorAction SilentlyContinue }
+  return $null
+}
+
+# Older builds have no TRAINER_POS_AUTO: press F9 in the game window (the trainer reads F9 only
+# while the game has focus). Alt is tapped first so Windows lets this process move the focus.
+function Send-F9([int]$cmdPid) {
+  $g = Get-GameProcess $cmdPid
+  if (-not $g -or $g.MainWindowHandle -eq [IntPtr]::Zero) { return $false }
+  $h = $g.MainWindowHandle
+  if ([BenchNative.U]::IsIconic($h)) { [void][BenchNative.U]::ShowWindow($h, 9) }
+  [BenchNative.U]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [BenchNative.U]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+  [void][BenchNative.U]::SetForegroundWindow($h)
+  Start-Sleep -Milliseconds 300
+  [BenchNative.U]::keybd_event(0x78, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 200
+  [BenchNative.U]::keybd_event(0x78, 0, 2, [UIntPtr]::Zero)
+  return $true
+}
+
+# A small JPEG of the primary screen (the game runs full screen), to check afterwards what a run did.
+function Save-Screenshot([string]$path) {
+  try {
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+    $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+    $w = 960; $h = [int]($b.Height * $w / $b.Width)
+    $small = New-Object System.Drawing.Bitmap $bmp, $w, $h
+    $small.Save($path, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+    $g.Dispose(); $bmp.Dispose(); $small.Dispose()
+  } catch { }
+}
+
+function Stop-Game($proc) {
+  if ($proc -and -not $proc.HasExited) { & taskkill /T /F /PID $proc.Id 2>&1 | Out-Null }
+  try { [void]$proc.WaitForExit(15000) } catch { }
+  Start-Sleep -Seconds 2
+}
+
+# Unattended: from launch until Cole is on the start spot. Returns "" when ready, else the reason.
+function Wait-SceneReady($proc, $log, [bool]$hasPos, $info) {
+  $padFile = $envs["PAD_FILE"]
+  $t0 = Get-Date
+  $auto = $false; $dialogs = 0; $f9 = 0; $lastF9 = [datetime]::MinValue; $restoring = $false
+  $firstWorld = $null; $tries = 0
+  while ($true) {
+    $el = ((Get-Date) - $t0).TotalSeconds
+    if ($proc.HasExited) { return "the game exited while loading (code $($proc.ExitCode))" }
+    if ($el -gt $ReadyTimeout) { return "not in the scene after $ReadyTimeout s" }
+    if ($el -gt 60 -and ((Get-Date) - $log.lastGrowth).TotalSeconds -gt $HangSeconds) { return "the log stopped for $HangSeconds s while loading" }
+    foreach ($l in ((Read-LogTail $log) -split "`n")) {
+      if ($l -match "^\[uiov\] dialog open") {
+        # Answer it with CROSS (OK / YES), as a player would.
+        $dialogs++; Start-Sleep -Milliseconds 500
+        Set-Content -Path $padFile -Value "0x4000" -NoNewline -Encoding ASCII
+        Write-Host "  boot dialog answered: $($l.Substring(0, [math]::Min(90, $l.Length)))"
+      }
+      elseif ($l -match "^\[TRAINER\] auto restore position: on") { $auto = $true }
+      elseif ($l -match "^\[TRAINER\] auto restore position: done") { $info.restore = "auto"; return "" }
+      elseif ($l -match "^\[TRAINER\] auto restore position: gave up") { return "the position did not hold after 3 restores" }
+      elseif ($l -match "^\[TRAINER\] restore position: no saved position") { return "the game could not read the position file" }
+      elseif ($l -match "^\[TRAINER\] restore position from") { $restoring = $true; $tries++ }
+      elseif ($l -match "^\[TRAINER\] restore position: \d+ frames after release Cole is (\d+) cm") {
+        $info.restore_cm = [int]$Matches[1]; $restoring = $false
+        if (-not $auto) {
+          if ($info.restore_cm -le 150) { $info.restore = "f9"; return "" }
+          if ($tries -ge 3) { return "the position did not hold after 3 restores" }
+          $lastF9 = [datetime]::MinValue   # press again now
+        }
+      }
+      elseif ($l -match "^\[FRAMEPCT\] t=" -and -not $firstWorld) { $firstWorld = Get-Date }
+    }
+    if (-not $hasPos) {
+      # No start spot for this scene: ready once the world renders (first telemetry window).
+      if ($firstWorld) { $info.restore = "none"; return "" }
+    } elseif (-not $auto -and -not $restoring) {
+      # Older build: press F9 once the world is up, again every 10 s until the trainer reacts.
+      $since = if ($firstWorld) { ((Get-Date) - $firstWorld).TotalSeconds } else { -1 }
+      if ($since -ge 5 -and ((Get-Date) - $lastF9).TotalSeconds -ge 10) {
+        if (Send-F9 $proc.Id) { $f9++; $lastF9 = Get-Date; Write-Host "  pressed F9 in the game window ($f9)" }
+      }
+    }
+    Start-Sleep -Milliseconds 500
+  }
+}
+
+# Unattended: what a player does on the start spot before the scene begins (e.g. the fight scene's
+# talk to the quest giver), from bench-saves\<scene>\start.txt, KEY=VALUE lines:
+#   press=0x1000      PS3 button mask to press (PAD_FILE encoding; 0x1000 = TRIANGLE)
+#   until=<regex>     the scene has begun once a game log line matches this
+#   every=5           seconds between presses while it has not
+#   timeout=90        give up (and retry the run) after this many seconds
+#   settle=0          seconds to wait after the match before the warm-up
+#   route=0:128,0 70:128,255
+#                     left stick during warm-up and measuring (the city scene's walk): from <s> seconds
+#                     after the warm-up starts hold the stick at <x>,<y> (0-255, 128 = centre, y 0 = forward)
+# Returns "" when done (or there is no start.txt), else the reason it failed.
+function Start-SceneAction($proc, $log, [string]$file, $info) {
+  if (-not (Test-Path $file)) { return "" }
+  $cfg = @{ press = ""; until = ""; every = "5"; timeout = "90"; settle = "0"; route = "" }
+  foreach ($line in Get-Content $file) {
+    $l = $line.Trim(); if (-not $l -or $l.StartsWith("#")) { continue }
+    $i = $l.IndexOf("="); if ($i -gt 0) { $cfg[$l.Substring(0, $i).Trim()] = $l.Substring($i + 1).Trim() }
+  }
+  $info.route = @()
+  foreach ($seg in ($cfg.route -split "\s+" | Where-Object { $_ })) {
+    if ($seg -match "^(\d+(?:\.\d+)?):(\d+),(\d+)$") { $info.route += , @([double]$Matches[1], [int]$Matches[2], [int]$Matches[3]) }
+    else { return "bad route step '$seg' in $file" }
+  }
+  if (-not $cfg.press) { return "" }
+  $padFile = $envs["PAD_FILE"]
+  $t0 = Get-Date; $last = [datetime]::MinValue; $n = 0
+  while ($true) {
+    if ($proc.HasExited) { return "the game exited while starting the scene" }
+    $el = ((Get-Date) - $t0).TotalSeconds
+    foreach ($l in ((Read-LogTail $log) -split "`n")) {
+      if ($cfg.until -and $l -match $cfg.until) {
+        $info.start_action = "pressed $($cfg.press) x$n, began after $([math]::Round($el)) s"
+        Write-Host "  scene started ($($info.start_action)): $($l.Trim())"
+        if ([int]$cfg.settle -gt 0) { Start-Sleep -Seconds ([int]$cfg.settle) }
+        return ""
+      }
+    }
+    if ($el -gt [int]$cfg.timeout) { return "the scene did not start (no log line matching '$($cfg.until)' after $n presses of $($cfg.press))" }
+    if (((Get-Date) - $last).TotalSeconds -ge [double]$cfg.every) {
+      Set-Content -Path $padFile -Value "$($cfg.press) 20" -NoNewline -Encoding ASCII
+      $n++; $last = Get-Date
+      if ($Screenshots -gt 0) { $sd = Join-Path (Split-Path -Parent $log.path) "shots"; New-Item -ItemType Directory -Force -Path $sd | Out-Null; Save-Screenshot (Join-Path $sd ("start_{0:D2}.jpg" -f $n)) }
+      if (-not $cfg.until) { $info.start_action = "pressed $($cfg.press)"; return "" }
+    }
+    Start-Sleep -Milliseconds 250
+  }
+}
+
 # ---- runs ---------------------------------------------------------------------------------------
 $runDirs = @()
+$failures = @()
 try {
   Write-BenchSettings
   for ($r = 1; $r -le $Repeat; $r++) {
+   $maxTries = if ($Unattended) { 1 + [math]::Max(0, $Retries) } else { 1 }
+   for ($try = 1; $try -le $maxTries; $try++) {
     $dir = Join-Path $Out ("{0}_{1}_{2}_r{3}" -f $session, $Label, $Scene, $r)
+    if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $errLog = Join-Path $dir "game.err.log"; $outLog = Join-Path $dir "game.out.log"
     Copy-Item $settings (Join-Path $dir "settings.ini")
@@ -176,6 +367,11 @@ try {
         if (Test-Path $pf) { $envs["TRAINER_POS_FILE"] = $pf; break }
       }
     }
+    if ($Unattended) {
+      $envs["PAD_FILE"] = Join-Path $dir "pad.txt"
+      Set-Content -Path $envs["PAD_FILE"] -Value "" -NoNewline -Encoding ASCII
+      if ($envs.Contains("TRAINER_POS_FILE")) { $envs["TRAINER_POS_AUTO"] = [string]$AutoRestoreFrames } else { $envs.Remove("TRAINER_POS_AUTO") }
+    }
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $env:ComSpec
@@ -185,10 +381,22 @@ try {
     $psi.UseShellExecute = $false
     foreach ($k in $envs.Keys) { $psi.EnvironmentVariables[$k] = [string]$envs[$k] }
     Write-Host ""
-    Write-Host "Run $r of $Repeat ($Label, scene '$Scene', profile $Profile)"
+    $tryNote = if ($try -gt 1) { ", try $try of $maxTries" } else { "" }
+    Write-Host "Run $r of $Repeat ($Label, scene '$Scene', profile $Profile$tryNote)"
     $proc = [System.Diagnostics.Process]::Start($psi)
     $tStart = Get-Date
-    if ($NoPrompt) {
+    $fail = ""; $info = @{ restore = ""; restore_cm = $null; start_action = "" }
+    $log = @{ path = $errLog; pos = 0L; carry = ""; lastGrowth = (Get-Date) }
+    if ($Unattended) {
+      Write-Host "  waiting for the game to load the save and reach the start spot (up to $ReadyTimeout s)..."
+      $fail = Wait-SceneReady $proc $log ($envs.Contains("TRAINER_POS_FILE")) $info
+      if (-not $fail) { Write-Host ("  in the scene after {0:N0} s (position: {1}{2})" -f ((Get-Date) - $tStart).TotalSeconds, $info.restore, $(if ($null -ne $info.restore_cm) { ", $($info.restore_cm) cm off" } else { "" })) }
+      if (-not $fail) {
+        # The scene's start actions: the save folder's start.txt, else the one kept with the harness.
+        $startFile = if ($SaveDir -and (Test-Path (Join-Path $dir "savedata\start.txt"))) { Join-Path $dir "savedata\start.txt" } else { Join-Path $here "scenes\$Scene.start.txt" }
+        $fail = Start-SceneAction $proc $log $startFile $info
+      }
+    } elseif ($NoPrompt) {
       Write-Host "Waiting $BootSeconds s for the game to reach the scene..."
       Start-Sleep -Seconds $BootSeconds
     } else {
@@ -201,17 +409,35 @@ try {
     }
     $tMeasure = Get-Date
     $total = $Warmup + $Seconds
-    for ($s = 0; $s -lt $total; $s++) {
-      if ($proc.HasExited) { break }
-      $left = $total - $s
-      $phase = if ($s -lt $Warmup) { "warm-up" } else { "measuring" }
-      Write-Progress -Activity "Bench $Label / $Scene run $r" -Status "$phase, $left s left" -PercentComplete (100 * $s / $total)
-      Start-Sleep -Seconds 1
+    if (-not $fail) {
+      $tEnd = $tMeasure.AddSeconds($total)
+      $step = 0; $route = @(); if ($info.route) { $route = $info.route }   # not "if" as an expression: that would flatten the steps
+      $nextShot = 0
+      if ($Screenshots -gt 0) { New-Item -ItemType Directory -Force -Path (Join-Path $dir "shots") | Out-Null }
+      while ((Get-Date) -lt $tEnd) {
+        if ($proc.HasExited) { break }
+        if ($Screenshots -gt 0 -and ((Get-Date) - $tMeasure).TotalSeconds -ge $nextShot) {
+          Save-Screenshot (Join-Path $dir ("shots\t{0:D3}.jpg" -f [int]$nextShot)); $nextShot += $Screenshots
+        }
+        if ($Unattended) {
+          while ($step -lt $route.Count -and ((Get-Date) - $tMeasure).TotalSeconds -ge $route[$step][0]) {
+            Set-Content -Path $envs["PAD_FILE"] -Value "0 0 $($route[$step][1]) $($route[$step][2]) 128 128" -NoNewline -Encoding ASCII
+            Write-Host "  stick $($route[$step][1]),$($route[$step][2]) at $($route[$step][0]) s"
+            $step++; Start-Sleep -Milliseconds 120   # the game reads the file every 50 ms and empties it
+          }
+          [void](Read-LogTail $log)
+          if (((Get-Date) - $log.lastGrowth).TotalSeconds -gt $HangSeconds) { $fail = "the log stopped for $HangSeconds s (hung)"; break }
+        }
+        $s = ((Get-Date) - $tMeasure).TotalSeconds
+        $phase = if ($s -lt $Warmup) { "warm-up" } else { "measuring" }
+        Write-Progress -Activity "Bench $Label / $Scene run $r" -Status ("{0}, {1:N0} s left" -f $phase, ($total - $s)) -PercentComplete ([math]::Min(100, 100 * $s / $total))
+        Start-Sleep -Seconds 1
+      }
+      Write-Progress -Activity "Bench" -Completed
     }
-    Write-Progress -Activity "Bench" -Completed
     $crashed = $proc.HasExited
-    if (-not $crashed) { & taskkill /T /F /PID $proc.Id | Out-Null }
-    Start-Sleep -Seconds 2
+    if ($crashed -and -not $fail -and $Unattended) { $fail = "the game exited during the run (code $($proc.ExitCode))" }
+    Stop-Game $proc
     $run = [ordered]@{
       scene = $Scene; label = $Label; profile = $Profile; repeat = $r
       measure_seconds = $Seconds; warmup_seconds = $Warmup; res_scale = $ResScale; affinity = $Affinity
@@ -219,17 +445,45 @@ try {
       game_exited_early = $crashed
       profile_env = $profEnv; sysinfo = (Split-Path -Leaf $sysPath); save_dir = $SaveDir; save_name = $SaveName
       position_file = $(if ($envs.Contains("TRAINER_POS_FILE")) { $envs["TRAINER_POS_FILE"] } else { "" })
+      unattended = [bool]$Unattended; try = $try; status = $(if ($fail) { "failed" } else { "ok" }); failure = $fail
+      position_restore = $info.restore; position_restore_cm = $info.restore_cm; start_action = $info.start_action
+      exe = $exe
     }
     $run | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $dir "run.json") -Encoding UTF8
+    if ($fail) {
+      # Keep the failed try for a look, under a name budget.py's *_<label>_<scene>_r* globs do not match.
+      $failDir = Join-Path $Out ("{0}_{1}_{2}_failed{3}_r{4}" -f $session, $Label, $Scene, $try, $r)
+      if (Test-Path $failDir) { Remove-Item -Recurse -Force $failDir }
+      Move-Item $dir $failDir
+      $failures += "run $r try ${try}: $fail"
+      Write-Warning "Run $r, try $try failed: $fail (kept in $failDir)"
+      continue
+    }
     if ($crashed) { Write-Warning "The game closed before the end of the run; the result may be incomplete." }
     & $Python (Join-Path $here "parse_log.py") $errLog --measure-seconds $Seconds --out (Join-Path $dir "run.parsed.json") 2>&1 | Write-Host
     $runDirs += $dir
+    break
+   }
   }
 } finally {
   if ($null -ne $settingsBackup) { Set-Content -Path $settings -Value $settingsBackup -NoNewline -Encoding ASCII }
   elseif (Test-Path $settings) { Remove-Item $settings }
+  if ($Unattended) { [void][BenchNative.U]::SetThreadExecutionState([uint32]2147483648) }
 }
 
+$summary = [ordered]@{
+  session = $session; label = $Label; scene = $Scene; profile = $Profile
+  ok_runs = @($runDirs | ForEach-Object { Split-Path -Leaf $_ }); repeats = $Repeat; failures = $failures
+  budget = ""
+}
 Write-Host ""
-Write-Host "Budget table for this session:"
-& $Python (Join-Path $here "budget.py") --a @runDirs --label-a $Label --md (Join-Path $Out "budget_${session}_${Label}_${Scene}.md")
+if ($runDirs.Count -gt 0) {
+  Write-Host "Budget table for this session:"
+  $md = Join-Path $Out "budget_${session}_${Label}_${Scene}.md"
+  & $Python (Join-Path $here "budget.py") --a @runDirs --label-a $Label --md $md
+  $summary.budget = Split-Path -Leaf $md
+} else {
+  Write-Warning "No run of '$Scene' completed."
+}
+$summary | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $Out "summary_${session}_${Label}_${Scene}.json") -Encoding UTF8
+if ($runDirs.Count -lt $Repeat) { exit 1 }
