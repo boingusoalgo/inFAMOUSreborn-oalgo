@@ -70,6 +70,12 @@ batch takes about half an hour. The report is `bench-results\batch_<date>_<label
 budget table per scene and, with `-CompareTo`, the table against the newest runs of that label.
 The exit code is 0 only if every run completed, so a scheduled task can tell.
 
+Each scene's part is played by `bench\scenes\<scene>.start.txt`: the fight starts the mission and
+fires lightning for the whole run, idle turns to the city centre, city walks a route recorded once
+with `run_bench.ps1 -Scene city -RecordRoute` (see `bench\scenes.md`). The city walk and God Mode
+need a build with this branch's trainer (`TRAINER_POS_LOG`, `TRAINER_GOD`), so compare city only
+between builds that have it. `-Screenshots 10` keeps a picture every 10 s of each run.
+
 Leave the PC alone while it runs: the game window and the F9 fallback use the desktop, and other
 load on the PC shows up in the numbers.
 

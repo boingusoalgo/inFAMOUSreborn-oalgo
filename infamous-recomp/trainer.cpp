@@ -904,6 +904,15 @@ void pos_tick(uint32_t cole)
     s_k7 = k7; s_k9 = k9;
     pos_auto_tick(cole);
 
+    /* TRAINER_POS_LOG=<frames>: log where Cole is every <frames> frames, for the bench runner's recorded routes
+     * (harness/bench/run_bench.ps1 -RecordRoute records one, scenes/<scene>.start.txt follow= walks it). */
+    static int s_log_every = -1, s_log_n = 0;
+    if (s_log_every < 0) { const char* e = std::getenv("TRAINER_POS_LOG"); s_log_every = (e && *e) ? std::atoi(e) : 0; }
+    if (s_log_every > 0 && cole && ++s_log_n >= s_log_every) {
+        s_log_n = 0;
+        std::fprintf(stderr, "[TRAINER] pos %.1f %.1f %.1f\n", rdf(cole + kOffPos), rdf(cole + kOffPos + 4), rdf(cole + kOffPos + 8));
+    }
+
     if (g_req_pos_save.exchange(0)) {
         if (cole) pos_save(cole);
         else { g_res_pos.store(-1); g_res_pos_ms.store(now_ms()); }

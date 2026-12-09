@@ -45,7 +45,8 @@ param(
   [int]$HangSeconds = 60,       # -Unattended: no new log output for this long = the game hung
   [int]$Retries = 2,            # -Unattended: extra tries for a run that failed
   [int]$AutoRestoreFrames = 240, # -Unattended: frames Cole must be loaded before the position is restored
-  [int]$Screenshots = 0          # every this many seconds of warm-up and measuring, save a picture of the screen (shots\)
+  [int]$Screenshots = 0,         # every this many seconds of warm-up and measuring, save a picture of the screen (shots\)
+  [switch]$RecordRoute           # you walk the scene's route once; it is saved as bench-saves\<scene>\route.txt (needs a save folder)
 )
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -179,6 +180,12 @@ try {
 } catch { Write-Warning "Could not read the PC description: $_" }
 
 # ---- unattended helpers ---------------------------------------------------------------------------
+. (Join-Path $here "route.ps1")
+if ($RecordRoute) {
+  # Recording uses the unattended start (dialog, start spot), then hands over to you.
+  if (-not $SaveDir) { throw "-RecordRoute needs the scene's save folder (bench-saves\$Scene) to keep the route in." }
+  $Unattended = [switch]$true; $Repeat = 1; $Retries = 0
+}
 if ($Unattended) {
   Add-Type -Namespace BenchNative -Name U -MemberDefinition @'
 [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f);
@@ -313,15 +320,24 @@ function Wait-SceneReady($proc, $log, [bool]$hasPos, $info) {
 #   route=0:128,0 70:128,255
 #                     left stick during warm-up and measuring (the city scene's walk): from <s> seconds
 #                     after the warm-up starts hold the stick at <x>,<y> (0-255, 128 = centre, y 0 = forward)
+#   cycle=0x0C00,12,128,128,128,128,0.4 ...
+#                     during warm-up and measuring, over and over: press <mask> for <hold> polls with the
+#                     sticks at lx,ly,rx,ry, then wait <seconds> (the fight scene's attack loop)
+#   follow=route.txt  during warm-up and measuring, walk this recorded route there and back (route.ps1)
 # Returns "" when done (or there is no start.txt), else the reason it failed.
 function Start-SceneAction($proc, $log, [string]$file, $info) {
   if (-not (Test-Path $file)) { return "" }
-  $cfg = @{ press = ""; until = ""; every = "5"; timeout = "90"; settle = "0"; route = ""; pre = "" }
+  $cfg = @{ press = ""; until = ""; every = "5"; timeout = "90"; settle = "0"; route = ""; pre = ""; cycle = "" }
   foreach ($line in Get-Content $file) {
     $l = $line.Trim(); if (-not $l -or $l.StartsWith("#")) { continue }
     $i = $l.IndexOf("="); if ($i -gt 0) { $cfg[$l.Substring(0, $i).Trim()] = $l.Substring($i + 1).Trim() }
   }
-  $info.route = @()
+  $info.route = @(); $info.cycle = @()
+  foreach ($seg in ($cfg.cycle -split "\s+" | Where-Object { $_ })) {
+    $v = $seg -split ","
+    if ($v.Count -ne 7) { return "bad cycle step '$seg' in $file" }
+    $info.cycle += , @($v[0], [int]$v[1], [int]$v[2], [int]$v[3], [int]$v[4], [int]$v[5], [double]$v[6])
+  }
   foreach ($seg in ($cfg.route -split "\s+" | Where-Object { $_ })) {
     if ($seg -match "^(\d+(?:\.\d+)?):(\d+),(\d+)$") { $info.route += , @([double]$Matches[1], [int]$Matches[2], [int]$Matches[3]) }
     else { return "bad route step '$seg' in $file" }
@@ -395,11 +411,19 @@ try {
     # The scene's start actions (-Unattended): the save folder's start.txt, else the one kept with the
     # harness. Its env=KEY=VALUE lines go into the game's environment (e.g. TRAINER_GOD=1).
     $startFile = if ($SaveDir -and (Test-Path (Join-Path $dir "savedata\start.txt"))) { Join-Path $dir "savedata\start.txt" } else { Join-Path $here "scenes\$Scene.start.txt" }
-    if ($Unattended -and (Test-Path $startFile)) {
+    # follow=<route file>: walk a recorded route (route.ps1); it is looked for in the save folder, then here.
+    $followFile = $null; $envs.Remove("TRAINER_POS_LOG")
+    if ($Unattended -and -not $RecordRoute -and (Test-Path $startFile)) {
       foreach ($line in Get-Content $startFile) {
         if ($line.Trim() -match "^env=([A-Za-z0-9_]+)=(.*)$") { $envs[$Matches[1]] = $Matches[2] }
+        if ($line.Trim() -match "^follow=(.+)$") {
+          $fn = $Matches[1].Trim()
+          foreach ($c in @((Join-Path $dir "savedata\$fn"), (Join-Path $here "scenes\$fn"))) { if (Test-Path $c) { $followFile = $c; break } }
+          if (-not $followFile) { throw "The '$Scene' start file wants route '$fn', which is not in $SaveDir or $(Join-Path $here 'scenes'). Record it with -RecordRoute." }
+        }
       }
     }
+    if ($followFile -or $RecordRoute) { $envs["TRAINER_POS_LOG"] = "6" }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $env:ComSpec
     $quoted = (@($exe) + $args_ | ForEach-Object { '"' + $_ + '"' }) -join " "
@@ -418,6 +442,27 @@ try {
       Write-Host "  waiting for the game to load the save and reach the start spot (up to $ReadyTimeout s)..."
       $fail = Wait-SceneReady $proc $log ($envs.Contains("TRAINER_POS_FILE")) $info
       if (-not $fail) { Write-Host ("  in the scene after {0:N0} s (position: {1}{2})" -f ((Get-Date) - $tStart).TotalSeconds, $info.restore, $(if ($null -ne $info.restore_cm) { ", $($info.restore_cm) cm off" } else { "" })) }
+      if (-not $fail -and $RecordRoute) {
+        # Everything the log says from here on is the route.
+        $null = Read-LogTail $log; $recStart = $log.pos
+        Write-Host ""
+        Write-Host "Recording. Walk the route in the game now (from the start spot to the end of it, one way)."
+        Write-Host "Then come back here and press Enter."
+        [void](Read-Host)
+        $fs = [System.IO.File]::Open($errLog, "Open", "Read", "ReadWrite, Delete")
+        try { [void]$fs.Seek($recStart, "Begin"); $sr = New-Object System.IO.StreamReader $fs; $text = $sr.ReadToEnd() } finally { $fs.Dispose() }
+        $positions = Get-LoggedPositions $text
+        Stop-Game $proc
+        if ($positions.Count -lt 2) { throw "No positions in the log: this build has no TRAINER_POS_LOG (rebuild the game with this branch's trainer.cpp)." }
+        $pts = Convert-ToRoute $positions 200
+        $routeFile = Join-Path $SaveDir "route.txt"
+        $lines = @("# inFamous bench route, recorded $(Get-Date -Format s): x y z in cm, about every 2 m") + ($pts | ForEach-Object { "{0:F1} {1:F1} {2:F1}" -f $_[0], $_[1], $_[2] })
+        Set-Content -Path $routeFile -Value $lines -Encoding ASCII
+        $len = 0.0; for ($i = 1; $i -lt $pts.Count; $i++) { $len += [math]::Sqrt([math]::Pow($pts[$i][0] - $pts[$i - 1][0], 2) + [math]::Pow($pts[$i][1] - $pts[$i - 1][1], 2)) }
+        Write-Host ("Saved {0} points, {1:N0} m, to {2}" -f $pts.Count, ($len / 100), $routeFile)
+        $recordedRoute = $routeFile
+        break
+      }
       if (-not $fail) {
         # The scene's start actions: the save folder's start.txt, else the one kept with the harness.
         $fail = Start-SceneAction $proc $log $startFile $info
@@ -440,6 +485,9 @@ try {
       $step = 0; $route = @(); if ($info.route) { $route = $info.route }   # not "if" as an expression: that would flatten the steps
       $nextShot = 0
       if ($Screenshots -gt 0) { New-Item -ItemType Directory -Force -Path (Join-Path $dir "shots") | Out-Null }
+      $follower = $null; $lastStick = ""; $lastPos = $null; $lastPosT = Get-Date
+      $cycle = @(); if ($info.cycle) { $cycle = $info.cycle }; $ci = 0; $cNext = Get-Date; $info.cycles = 0
+      if ($Unattended -and $followFile) { $follower = New-RouteFollower (Read-Route $followFile); $info.route_file = $followFile }
       while ((Get-Date) -lt $tEnd) {
         if ($proc.HasExited) { break }
         if ($Screenshots -gt 0 -and ((Get-Date) - $tMeasure).TotalSeconds -ge $nextShot) {
@@ -451,13 +499,27 @@ try {
             Write-Host "  stick $($route[$step][1]),$($route[$step][2]) at $($route[$step][0]) s"
             $step++; Start-Sleep -Milliseconds 120   # the game reads the file every 50 ms and empties it
           }
-          [void](Read-LogTail $log)
+          $txt = Read-LogTail $log
           if (((Get-Date) - $log.lastGrowth).TotalSeconds -gt $HangSeconds) { $fail = "the log stopped for $HangSeconds s (hung)"; break }
+          while ($cycle.Count -gt 0 -and (Get-Date) -ge $cNext) {
+            $c = $cycle[$ci]
+            Set-Content -Path $envs["PAD_FILE"] -Value "$($c[0]) $($c[1]) $($c[2]) $($c[3]) $($c[4]) $($c[5])" -NoNewline -Encoding ASCII
+            $cNext = (Get-Date).AddSeconds([math]::Max(0.1, $c[6]))
+            $ci = ($ci + 1) % $cycle.Count; if ($ci -eq 0) { $info.cycles++ }
+          }
+          if ($follower) {
+            $ps = Get-LoggedPositions $txt
+            if ($ps.Count -gt 0) { $lastPos = $ps[$ps.Count - 1]; $lastPosT = Get-Date }
+            elseif (((Get-Date) - $lastPosT).TotalSeconds -gt 10) { $fail = "no position in the log for 10 s (this build has no TRAINER_POS_LOG?)"; break }
+            $cmd = Step-RouteFollower $follower $lastPos
+            if ($cmd -and $cmd -ne $lastStick) { Set-Content -Path $envs["PAD_FILE"] -Value $cmd -NoNewline -Encoding ASCII; $lastStick = $cmd }
+            $info.route_laps = $follower.laps
+          }
         }
         $s = ((Get-Date) - $tMeasure).TotalSeconds
         $phase = if ($s -lt $Warmup) { "warm-up" } else { "measuring" }
         Write-Progress -Activity "Bench $Label / $Scene run $r" -Status ("{0}, {1:N0} s left" -f $phase, ($total - $s)) -PercentComplete ([math]::Min(100, 100 * $s / $total))
-        Start-Sleep -Seconds 1
+        if ($follower -or $cycle.Count -gt 0) { Start-Sleep -Milliseconds 100 } else { Start-Sleep -Seconds 1 }
       }
       Write-Progress -Activity "Bench" -Completed
     }
@@ -473,6 +535,7 @@ try {
       position_file = $(if ($envs.Contains("TRAINER_POS_FILE")) { $envs["TRAINER_POS_FILE"] } else { "" })
       unattended = [bool]$Unattended; try = $try; status = $(if ($fail) { "failed" } else { "ok" }); failure = $fail
       position_restore = $info.restore; position_restore_cm = $info.restore_cm; start_action = $info.start_action
+      route_file = $info.route_file; route_ends_reached = $info.route_laps; action_cycles = $info.cycles
       exe = $exe
     }
     $run | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $dir "run.json") -Encoding UTF8
@@ -498,6 +561,10 @@ try {
   if ($Unattended) { [void][BenchNative.U]::SetThreadExecutionState([uint32]2147483648) }
 }
 
+if ($recordedRoute) {
+  Write-Host "Now add 'follow=route.txt' to harness\bench\scenes\$Scene.start.txt (or bench-saves\$Scene\start.txt)."
+  exit 0
+}
 $summary = [ordered]@{
   session = $session; label = $Label; scene = $Scene; profile = $Profile
   ok_runs = @($runDirs | ForEach-Object { Split-Path -Leaf $_ }); repeats = $Repeat; failures = $failures

@@ -40,6 +40,31 @@ itself, checks it 60 frames after the release and tries again (up to 3 times) wh
 1.5 m off. The log shows `[TRAINER] auto restore position: done` when it held. Builds from before
 this option get F9 pressed in the game window by the runner instead.
 
+### What each scene does when nobody is there
+
+`scenes\<scene>.start.txt` (or `bench-saves\<scene>\start.txt`, which wins) says what a player would
+do; the keys are listed in `run_bench.ps1` above `Start-SceneAction`. With `-Screenshots 10` every
+run keeps a picture every 10 s in `shots\`, to check it did the right thing.
+
+| Scene | Unattended | By hand |
+|---|---|---|
+| fight | steps up to the quest giver, presses E (Start Mission); once the combat music plays, aims and fires the standard lightning attack in a slow sweep for the whole run. Cars blow up and Reapers die; Cole dies about every 20 s and the fight restarts at its checkpoint | blow up the parking-lot cars, kill 3 Reapers, let Cole die, repeat |
+| idle | turns Cole and the camera round to face the city centre, then no input | the same |
+| city | walks the recorded route (`follow=route.txt`) there and back for the whole run with God Mode on (`TRAINER_GOD=1`), steering from Cole's position (`TRAINER_POS_LOG`) | follow the dotted yellow line to the end of the road, turn round, walk back |
+
+The stick timings depend on the camera's turn speed, so check the screenshots after changing them.
+
+**Recording the city route** (once, at the PC, with a build that has this branch's trainer):
+
+```bat
+powershell -ExecutionPolicy Bypass -File harness\bench\run_bench.ps1 -Scene city -RecordRoute -Exe <that build's exe>
+```
+
+It starts the game on the scene's start spot; walk the route one way (turn round, follow the yellow
+line, cross the intersection, on to the end of the road), go back to the window and press Enter.
+The route goes to `bench-saves\city\route.txt`. Unattended runs then steer Cole along it, turn round at
+each end and keep going. He walks into cars now and then; after 2 s without moving he steps aside.
+
 `run_bench.ps1 -Scene city` then starts every run from a fresh copy of `bench-saves\city` (through
 `SAVEDATA_ROOT`), so autosaves during a run change nothing and your own save is never touched. It
 also loads the manual save, not the autosave: it picks the newest save in the folder whose subtitle
