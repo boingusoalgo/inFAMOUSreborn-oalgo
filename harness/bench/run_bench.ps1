@@ -133,7 +133,13 @@ if ($SaveDir) {
 # ---- settings.ini: bench values for the run, restored afterwards ------------------------------
 $settings = Join-Path $cwd "settings.ini"
 $settingsBackup = $null
-if (Test-Path $settings) { $settingsBackup = Get-Content $settings -Raw }
+$settingsSaved = "$settings.bench-backup"   # the player's own settings while a run has them changed
+if (Test-Path $settingsSaved) {
+  # A run before this one was stopped before it could put them back: they are in the backup file.
+  Copy-Item $settingsSaved $settings -Force
+  Write-Warning "Put back settings.ini from an interrupted benchmark run."
+}
+if (Test-Path $settings) { $settingsBackup = Get-Content $settings -Raw; Copy-Item $settings $settingsSaved -Force }
 $benchKeys = [ordered]@{ PRESENT_VSYNC = "0"; UI_FPS_CAP = "0"; FSR_FG = "0"; RES_SCALE = $ResScale }
 function Write-BenchSettings {
   $lines = @()
@@ -301,13 +307,16 @@ function Wait-SceneReady($proc, $log, [bool]$hasPos, $info) {
 #   every=5           seconds between presses while it has not
 #   timeout=90        give up (and retry the run) after this many seconds
 #   settle=0          seconds to wait after the match before the warm-up
+#   pre=40,128,128,128,0.3 ...
+#                     first, hold both sticks (left x,y, right x,y; 0-255, 128 = centre, y 0 = up) for
+#                     this many seconds, step by step, then centre them: walk up to someone, turn the camera
 #   route=0:128,0 70:128,255
 #                     left stick during warm-up and measuring (the city scene's walk): from <s> seconds
 #                     after the warm-up starts hold the stick at <x>,<y> (0-255, 128 = centre, y 0 = forward)
 # Returns "" when done (or there is no start.txt), else the reason it failed.
 function Start-SceneAction($proc, $log, [string]$file, $info) {
   if (-not (Test-Path $file)) { return "" }
-  $cfg = @{ press = ""; until = ""; every = "5"; timeout = "90"; settle = "0"; route = "" }
+  $cfg = @{ press = ""; until = ""; every = "5"; timeout = "90"; settle = "0"; route = ""; pre = "" }
   foreach ($line in Get-Content $file) {
     $l = $line.Trim(); if (-not $l -or $l.StartsWith("#")) { continue }
     $i = $l.IndexOf("="); if ($i -gt 0) { $cfg[$l.Substring(0, $i).Trim()] = $l.Substring($i + 1).Trim() }
@@ -317,8 +326,18 @@ function Start-SceneAction($proc, $log, [string]$file, $info) {
     if ($seg -match "^(\d+(?:\.\d+)?):(\d+),(\d+)$") { $info.route += , @([double]$Matches[1], [int]$Matches[2], [int]$Matches[3]) }
     else { return "bad route step '$seg' in $file" }
   }
-  if (-not $cfg.press) { return "" }
   $padFile = $envs["PAD_FILE"]
+  if ($cfg.pre) {
+    foreach ($seg in ($cfg.pre -split "\s+" | Where-Object { $_ })) {
+      if ($seg -notmatch "^(\d+),(\d+),(\d+),(\d+),(\d+(?:\.\d+)?)$") { return "bad pre step '$seg' in $file" }
+      Set-Content -Path $padFile -Value "0 0 $($Matches[1]) $($Matches[2]) $($Matches[3]) $($Matches[4])" -NoNewline -Encoding ASCII
+      Start-Sleep -Milliseconds ([int](1000 * [double]$Matches[5]))
+    }
+    Set-Content -Path $padFile -Value "0 0 128 128 128 128" -NoNewline -Encoding ASCII
+    Start-Sleep -Milliseconds 1000
+    if ($Screenshots -gt 0) { $sd = Join-Path (Split-Path -Parent $log.path) "shots"; New-Item -ItemType Directory -Force -Path $sd | Out-Null; Save-Screenshot (Join-Path $sd "start_pre.jpg") }
+  }
+  if (-not $cfg.press) { return "" }
   $t0 = Get-Date; $last = [datetime]::MinValue; $n = 0
   while ($true) {
     if ($proc.HasExited) { return "the game exited while starting the scene" }
@@ -373,6 +392,14 @@ try {
       if ($envs.Contains("TRAINER_POS_FILE")) { $envs["TRAINER_POS_AUTO"] = [string]$AutoRestoreFrames } else { $envs.Remove("TRAINER_POS_AUTO") }
     }
 
+    # The scene's start actions (-Unattended): the save folder's start.txt, else the one kept with the
+    # harness. Its env=KEY=VALUE lines go into the game's environment (e.g. TRAINER_GOD=1).
+    $startFile = if ($SaveDir -and (Test-Path (Join-Path $dir "savedata\start.txt"))) { Join-Path $dir "savedata\start.txt" } else { Join-Path $here "scenes\$Scene.start.txt" }
+    if ($Unattended -and (Test-Path $startFile)) {
+      foreach ($line in Get-Content $startFile) {
+        if ($line.Trim() -match "^env=([A-Za-z0-9_]+)=(.*)$") { $envs[$Matches[1]] = $Matches[2] }
+      }
+    }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $env:ComSpec
     $quoted = (@($exe) + $args_ | ForEach-Object { '"' + $_ + '"' }) -join " "
@@ -393,7 +420,6 @@ try {
       if (-not $fail) { Write-Host ("  in the scene after {0:N0} s (position: {1}{2})" -f ((Get-Date) - $tStart).TotalSeconds, $info.restore, $(if ($null -ne $info.restore_cm) { ", $($info.restore_cm) cm off" } else { "" })) }
       if (-not $fail) {
         # The scene's start actions: the save folder's start.txt, else the one kept with the harness.
-        $startFile = if ($SaveDir -and (Test-Path (Join-Path $dir "savedata\start.txt"))) { Join-Path $dir "savedata\start.txt" } else { Join-Path $here "scenes\$Scene.start.txt" }
         $fail = Start-SceneAction $proc $log $startFile $info
       }
     } elseif ($NoPrompt) {
@@ -468,6 +494,7 @@ try {
 } finally {
   if ($null -ne $settingsBackup) { Set-Content -Path $settings -Value $settingsBackup -NoNewline -Encoding ASCII }
   elseif (Test-Path $settings) { Remove-Item $settings }
+  Remove-Item $settingsSaved -ErrorAction SilentlyContinue
   if ($Unattended) { [void][BenchNative.U]::SetThreadExecutionState([uint32]2147483648) }
 }
 

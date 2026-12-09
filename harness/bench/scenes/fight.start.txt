@@ -1,5 +1,6 @@
-# Fight: talk to the quest giver (TRIANGLE) until the combat music starts.
+# Fight: step left up to the quest giver (Start Mission prompt), press E (TRIANGLE) until the combat music starts.
+pre=40,128,128,128,0.3
 press=0x1000
 until=combat\d*_loop
-every=4
-timeout=90
+every=3
+timeout=60

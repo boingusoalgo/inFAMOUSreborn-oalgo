@@ -1320,4 +1320,7 @@ extern "C" void infamous_trainer_install(void)
     g_pad_title_tick_fn = trainer_tick;
     g_uiov_trainer = &kApi;
     std::fprintf(stderr, "[TRAINER] installed (F10)\n");
+    /* TRAINER_GOD=1: God Mode from the start (unattended bench fights, where nobody fights back). */
+    const char* g = std::getenv("TRAINER_GOD");
+    if (g && *g == '1') { g_god.store(1); std::fprintf(stderr, "[TRAINER] god mode ON (TRAINER_GOD=1)\n"); }
 }

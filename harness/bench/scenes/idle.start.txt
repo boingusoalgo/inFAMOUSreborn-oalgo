@@ -1,0 +1,2 @@
+# Idle: turn Cole and the camera around to face the city centre, then no input.
+pre=128,255,128,128,0.12 128,128,255,128,0.5
