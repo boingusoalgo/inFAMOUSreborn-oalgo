@@ -45,6 +45,12 @@ if (-not $Install -or -not (Test-Path (Join-Path $Install "installer\launch.txt"
   throw "Could not find installer\launch.txt. Pass -Install <your inFamous install folder> (the one Setup installed to)."
 }
 $Install = (Resolve-Path $Install).Path
+# Python: the installer's own venv when no other was named (a fresh Windows has no python on PATH,
+# only the Microsoft Store alias, which fails).
+if ($Python -eq "python") {
+  $venvPy = Join-Path $Install ".installer\venv\Scripts\python.exe"
+  if (Test-Path $venvPy) { $Python = $venvPy }
+}
 if (-not $Out) { $Out = Join-Path $repo "bench-results" }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 
