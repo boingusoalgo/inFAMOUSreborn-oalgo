@@ -8,7 +8,7 @@ every new piece is tested against.
 |------|--------|-------|
 | SPU translator | `spu/` | translates and passes its tests on all of the game's SPU code; not yet hooked into the game |
 | job scheduler | `sched/` | see `sched/README.md` |
-| PPU translator | not started | |
+| PPU translator | `ppu/` | translates 27,092 of 27,305 functions and matches the old code in its tests; not yet hooked into the game; see `ppu/README.md` |
 | GPU vertex work | not started | |
 
 The game's code is not in this repository. Tests and benchmarks take paths to an installed copy.
