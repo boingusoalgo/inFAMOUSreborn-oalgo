@@ -29,7 +29,8 @@ param(
   [switch]$NoPrompt,
   [int]$BootSeconds = 90,
   [string]$Python = "python",
-  [string]$Exe = ""
+  [string]$Exe = "",
+  [string]$SaveDir = ""   # a copy of the savedata folder for this scene (default: <install>\bench-saves\<Scene> if it exists)
 )
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -79,6 +80,15 @@ foreach ($line in Get-Content $profFile) {
 }
 foreach ($k in $profEnv.Keys) { $envs[$k] = $profEnv[$k] }
 if ($Affinity) { $envs["PS3_AFFINITY"] = $Affinity }
+# Per-scene saves: the game keeps one save, so each scene keeps its own copy of the savedata folder.
+# Every run gets a fresh copy of it (SAVEDATA_ROOT), so autosaves during a run never change the scene.
+if (-not $SaveDir) { $cand = Join-Path $Install "bench-saves\$Scene"; if (Test-Path $cand) { $SaveDir = $cand } }
+if ($SaveDir) {
+  $SaveDir = (Resolve-Path $SaveDir).Path
+  Write-Host "Scene save: $SaveDir (a fresh copy for every run)"
+} else {
+  Write-Warning "No bench-saves\$Scene folder: the game will use your normal save. See harness\bench\scenes.md."
+}
 
 # ---- settings.ini: bench values for the run, restored afterwards ------------------------------
 $settings = Join-Path $cwd "settings.ini"
@@ -131,6 +141,11 @@ try {
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $errLog = Join-Path $dir "game.err.log"; $outLog = Join-Path $dir "game.out.log"
     Copy-Item $settings (Join-Path $dir "settings.ini")
+    if ($SaveDir) {
+      $runSave = Join-Path $dir "savedata"
+      Copy-Item -Recurse -Force $SaveDir $runSave
+      $envs["SAVEDATA_ROOT"] = $runSave
+    }
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $env:ComSpec
@@ -168,7 +183,7 @@ try {
       measure_seconds = $Seconds; warmup_seconds = $Warmup; res_scale = $ResScale; affinity = $Affinity
       started = $tStart.ToString("s"); measure_started = $tMeasure.ToString("s")
       game_exited_early = $crashed
-      profile_env = $profEnv; sysinfo = (Split-Path -Leaf $sysPath)
+      profile_env = $profEnv; sysinfo = (Split-Path -Leaf $sysPath); save_dir = $SaveDir
     }
     $run | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $dir "run.json") -Encoding UTF8
     if ($crashed) { Write-Warning "The game closed before the end of the run; the result may be incomplete." }

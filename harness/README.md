@@ -29,13 +29,15 @@ newer than the version these changes were made on.
 ## 1. Baseline: the frame budget
 
 Pick three scenes and keep them fixed for the whole rebuild (see `bench/scenes.md`): a city
-traversal, a fight, and a cutscene. Make a save at the start of each.
+traversal, a fight, and standing idle. The game has one save, so copy the save folder into
+`bench-saves\<scene>` after saving at each scene's start; the runner starts every run from a
+fresh copy of it.
 
 ```bat
 cd C:\Games\inFamous
 powershell -ExecutionPolicy Bypass -File harness\bench\run_bench.ps1 -Scene city  -Label old
 powershell -ExecutionPolicy Bypass -File harness\bench\run_bench.ps1 -Scene fight -Label old
-powershell -ExecutionPolicy Bypass -File harness\bench\run_bench.ps1 -Scene cutscene -Label old
+powershell -ExecutionPolicy Bypass -File harness\bench\run_bench.ps1 -Scene idle -Label old
 ```
 
 Each command runs the scene three times (`-Repeat`): it starts the game, you load the save and press

@@ -7,11 +7,24 @@ the saves, and do not change a scene later: add a new one instead.
 |---|---|---|---|
 | City traversal | `city` | _slot / file_ | _where Cole stands; route to follow (e.g. run along the road, no fighting)_ |
 | Fight | `fight` | _slot / file_ | _where; which enemies; keep using the same powers_ |
-| Cutscene | `cutscene` | _slot / file_ | _which cutscene; press nothing_ |
+| Idle | `idle` | _slot / file_ | _rooftop over a busy street; no input for the whole run_ |
 
 Why these three: traversal stresses streaming and the renderer (many draws, vertex conversion),
-fights stress game logic and SPU jobs (animation, physics, effects), and a cutscene is a repeatable
-sequence with no input, which makes it the least noisy of the three.
+fights stress game logic and SPU jobs (animation, physics, effects), and idle has no input at all,
+which makes it the least noisy of the three. (The plan said "cutscene"; most of the game's story
+scenes are videos and the in-engine ones are too short for a 2.5 minute run.)
+
+## Keeping one save per scene
+
+The game has a single save. Keep a copy of the save folder per scene and the runner uses it:
+
+1. Get to the scene's start and save (overwrite is fine).
+2. Close the game, then copy `infamous-recomp\gamedata\dev_hdd0\home\00000001\savedata` from the
+   install to `bench-saves\<scene>` in the install (e.g. `bench-saves\city\`).
+3. Repeat for the next scene.
+
+`run_bench.ps1 -Scene city` then starts every run from a fresh copy of `bench-saves\city` (through
+`SAVEDATA_ROOT`), so autosaves during a run change nothing and your own save is never touched.
 
 Tips for steady numbers
 
