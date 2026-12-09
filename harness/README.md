@@ -29,9 +29,9 @@ newer than the version these changes were made on.
 ## 1. Baseline: the frame budget
 
 Pick three scenes and keep them fixed for the whole rebuild (see `bench/scenes.md`): a city
-traversal, a fight, and standing idle. The game has one save, so copy the save folder into
+traversal, a fight, and standing idle. The game has one manual save, so copy the save folder into
 `bench-saves\<scene>` after saving at each scene's start; the runner starts every run from a
-fresh copy of it.
+fresh copy of it and loads the manual save in it, never the autosave (see `bench\scenes.md`).
 
 ```bat
 cd C:\Games\inFamous

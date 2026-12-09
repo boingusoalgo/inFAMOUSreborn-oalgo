@@ -6,6 +6,7 @@
 - a changed job is caught (registers, local store, guest memory, mailbox) and a job that reads
   memory the capture never saw reports a divergence
 - the log parser and budget table on lines printed with the old port's own printf formats
+- the save list cellSaveData hands the game: newest first, and SAVEDATA_FIRST wins
 Needs a C compiler (cc, gcc or clang) for the C parts; those tests are skipped without one.
 """
 from __future__ import annotations
@@ -207,6 +208,51 @@ class LogParserTest(unittest.TestCase):
         self.assertEqual(budget.main(["--a", *self.log_a, "--b", *self.log_b, "--measure-seconds", "30", "--md", md]), 0)
         with open(md) as f:
             self.assertIn("| Average fps |", f.read())
+
+
+@unittest.skipIf(CC is None or os.name == "nt", "no C compiler (or Windows: the stubs are for cc/gcc/clang)")
+class SaveListTest(unittest.TestCase):
+    """inFamous resumes from the first save in the list: the autosave must not win by name."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.exe = os.path.join(cls.tmp, "savedata_list")
+        rt = os.path.join(os.path.dirname(ROOT), "ps3recomp")
+        subprocess.run([CC, "-std=gnu99", "-w", "-I", os.path.join(rt, "include"), "-I", os.path.join(rt, "libs", "system"),
+                        "-o", cls.exe, os.path.join(HERE, "savedata_list.c")], check=True)
+        cls.root = os.path.join(cls.tmp, "savedata")
+        for name, sub, t in (("BLES00000_INFAMOUS_0", "(Autosave) 6. Blood Trail", 1000),
+                             ("BLES00000_INFAMOUS_1", "6. Blood Trail", 2000)):
+            os.makedirs(os.path.join(cls.root, name))
+            sfo = os.path.join(cls.root, name, "PARAM.SFO")
+            with open(sfo, "w") as f:
+                f.write(f"TITLE=inFamous\nSUB_TITLE={sub}\nLIST_PARAM=\n")
+            os.utime(sfo, (t, t))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def order(self, sort_type=0, sort_order=0, first=None):
+        env = dict(os.environ, SAVEDATA_ROOT=self.root)
+        env.pop("SAVEDATA_FIRST", None)
+        if first:
+            env["SAVEDATA_FIRST"] = first
+        out = subprocess.run([self.exe, str(sort_type), str(sort_order)], env=env, check=True,
+                             capture_output=True, text=True).stdout
+        return [l[4:] for l in out.splitlines() if l.startswith("DIR ")]
+
+    def test_newest_first(self):
+        self.assertEqual(self.order(0, 0), ["BLES00000_INFAMOUS_1", "BLES00000_INFAMOUS_0"])
+        self.assertEqual(self.order(0, 1), ["BLES00000_INFAMOUS_0", "BLES00000_INFAMOUS_1"])
+
+    def test_by_subtitle(self):
+        self.assertEqual(self.order(1, 1), ["BLES00000_INFAMOUS_0", "BLES00000_INFAMOUS_1"])
+
+    def test_savedata_first(self):
+        self.assertEqual(self.order(0, 1, first="BLES00000_INFAMOUS_1")[0], "BLES00000_INFAMOUS_1")
+        self.assertEqual(self.order(0, 0, first="missing")[0], "BLES00000_INFAMOUS_1")
 
 
 if __name__ == "__main__":

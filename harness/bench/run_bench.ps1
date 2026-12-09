@@ -30,7 +30,8 @@ param(
   [int]$BootSeconds = 90,
   [string]$Python = "python",
   [string]$Exe = "",
-  [string]$SaveDir = ""   # a copy of the savedata folder for this scene (default: <install>\bench-saves\<Scene> if it exists)
+  [string]$SaveDir = "",  # a copy of the savedata folder for this scene (default: <install>\bench-saves\<Scene> if it exists)
+  [string]$SaveName = ""  # the save folder in it to load (default: the newest one that is not an autosave)
 )
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -85,7 +86,23 @@ if ($Affinity) { $envs["PS3_AFFINITY"] = $Affinity }
 if (-not $SaveDir) { $cand = Join-Path $Install "bench-saves\$Scene"; if (Test-Path $cand) { $SaveDir = $cand } }
 if ($SaveDir) {
   $SaveDir = (Resolve-Path $SaveDir).Path
-  Write-Host "Scene save: $SaveDir (a fresh copy for every run)"
+  # The game keeps an autosave (SUB_TITLE "(Autosave) ...") next to the manual save and resumes
+  # from the first save the runtime lists. SAVEDATA_FIRST puts the scene's manual save first, so a
+  # run never starts from an autosave, even one written after the manual save.
+  if (-not $SaveName) {
+    $manual = Get-ChildItem -Directory $SaveDir | Where-Object {
+      $sfo = Join-Path $_.FullName "PARAM.SFO"
+      (Test-Path $sfo) -and -not ((Get-Content $sfo -Raw) -match "(?m)^SUB_TITLE=\(Autosave\)")
+    } | Sort-Object { (Get-Item (Join-Path $_.FullName "PARAM.SFO")).LastWriteTime } -Descending | Select-Object -First 1
+    if ($manual) { $SaveName = $manual.Name }
+  }
+  if ($SaveName) {
+    if (-not (Test-Path (Join-Path $SaveDir $SaveName))) { throw "No save folder '$SaveName' in $SaveDir" }
+    $envs["SAVEDATA_FIRST"] = $SaveName
+    Write-Host "Scene save: $SaveDir\$SaveName (a fresh copy of the folder for every run)"
+  } else {
+    Write-Warning "No manual save in $SaveDir (only autosaves): the game will load the newest save there."
+  }
 } else {
   Write-Warning "No bench-saves\$Scene folder: the game will use your normal save. See harness\bench\scenes.md."
 }
@@ -183,7 +200,7 @@ try {
       measure_seconds = $Seconds; warmup_seconds = $Warmup; res_scale = $ResScale; affinity = $Affinity
       started = $tStart.ToString("s"); measure_started = $tMeasure.ToString("s")
       game_exited_early = $crashed
-      profile_env = $profEnv; sysinfo = (Split-Path -Leaf $sysPath); save_dir = $SaveDir
+      profile_env = $profEnv; sysinfo = (Split-Path -Leaf $sysPath); save_dir = $SaveDir; save_name = $SaveName
     }
     $run | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $dir "run.json") -Encoding UTF8
     if ($crashed) { Write-Warning "The game closed before the end of the run; the result may be incomplete." }

@@ -16,15 +16,21 @@ scenes are videos and the in-engine ones are too short for a 2.5 minute run.)
 
 ## Keeping one save per scene
 
-The game has a single save. Keep a copy of the save folder per scene and the runner uses it:
+The game keeps one manual save (`BLES00000_INFAMOUS_1`) and one autosave (`BLES00000_INFAMOUS_0`,
+subtitle "(Autosave) ...") and at boot resumes from the first save in the list it is given. Keep a
+copy of the save folder per scene and the runner uses it:
 
-1. Get to the scene's start and save (overwrite is fine).
+1. Get to the scene's start and save from the pause menu (overwrite is fine).
 2. Close the game, then copy `infamous-recomp\gamedata\dev_hdd0\home\00000001\savedata` from the
    install to `bench-saves\<scene>` in the install (e.g. `bench-saves\city\`).
 3. Repeat for the next scene.
 
 `run_bench.ps1 -Scene city` then starts every run from a fresh copy of `bench-saves\city` (through
-`SAVEDATA_ROOT`), so autosaves during a run change nothing and your own save is never touched.
+`SAVEDATA_ROOT`), so autosaves during a run change nothing and your own save is never touched. It
+also loads the manual save, not the autosave: it picks the newest save in the folder whose subtitle
+does not start with "(Autosave)" and passes it as `SAVEDATA_FIRST`, which puts it first in the list.
+`-SaveName BLES00000_INFAMOUS_1` names it yourself. The runner prints the save it chose, and the
+game log shows the list as `[cellSaveData] list[0] '...'  <- first`.
 
 Tips for steady numbers
 
