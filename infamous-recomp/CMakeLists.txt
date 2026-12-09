@@ -267,6 +267,16 @@ set(PORT_PPU_VR_LIST "${CMAKE_CURRENT_SOURCE_DIR}/tools/v241B_vr_hot.txt" CACHE 
 set(PORT_PPU_MEMLEAN "OFF" CACHE STRING "Lifted PPU lean guest accessors (v243A/v245): OFF, AB or ALL")
 set_property(CACHE PORT_PPU_MEMLEAN PROPERTY STRINGS OFF AB ALL)
 set(PORT_PPU_MEMLEAN_LIST "${CMAKE_CURRENT_SOURCE_DIR}/tools/v243A_mem_hot.txt" CACHE FILEPATH "Function list for PORT_PPU_MEMLEAN=AB/ALL (v243A/v245)")
+# PORT_PPU2 (default OFF): take PPU functions from the rebuild's translator (rebuild/ppu) instead of the lifted C.
+# HOT = the functions in the hot list, ALL = every function it translates. rebuild/ppu/wire.cmake does the work: it
+# builds the new objects and removes the replaced functions from copies of the lifted sources, before the passes
+# below see them. OFF = nothing changes.
+set(PORT_PPU2 "OFF" CACHE STRING "PPU functions from the rebuild translator: OFF, HOT or ALL")
+set_property(CACHE PORT_PPU2 PROPERTY STRINGS OFF HOT ALL)
+set(PPU2_OBJECTS "")
+if(NOT PORT_PPU2 STREQUAL "OFF")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/../rebuild/ppu/wire.cmake")
+endif()
 if(PORT_PPU_REGCACHE)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     set(_rc_flags --stats)
@@ -500,6 +510,7 @@ add_executable(${PROJECT_NAME}
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
     ${RECOMP_SOURCES}
+    ${PPU2_OBJECTS}
     ${SPU_SOURCES}
 )
 

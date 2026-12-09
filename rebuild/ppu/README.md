@@ -2,7 +2,7 @@
 
 Translates the game's PowerPC code to LLVM IR, one host function per guest function, with the guest
 registers held in locals. It is built next to the old port: nothing in the old port is changed, the
-result is not wired into the game yet, and every translated function is tested against the old
+result goes into the game only with a build option (off by default), and every translated function is tested against the old
 port's generated C.
 
 ```
@@ -12,6 +12,9 @@ ppu_ops.py         instruction decoder
 ppu_cfg.py         image, layout, branch classification, per-function control flow
 ppu_xlate.py       translator: layout + image -> LLVM IR
 build.py           translate + compile everything (checks the compiler version)
+ppu_strip.py       removes translated functions from the lifted sources (wiring in)
+wire.cmake         the game build's PORT_PPU2 option
+wire_build.ps1     builds a wired copy of an installed game next to the normal one
 rt/ppu2.h          the context (same layout as the old ppu_context) and the interface
 rt/ppu2_sem.h      what every instruction does, written once, on register pointers
 rt/ppu2_sem_bc.c   the same, compiled to bitcode and inlined into the translated code
@@ -104,6 +107,41 @@ otherwise). Translating takes about 15 s; compiling all of it takes about 5 minu
 reordering operations, so `build.py` refuses any other major version unless `--any-compiler` is
 given; run the tests again before trusting another version.
 
+## Wiring in
+
+`-DPORT_PPU2=HOT` or `ALL` on the game's CMake build (`infamous-recomp/CMakeLists.txt`) swaps the new
+functions in; `OFF` (the default) changes nothing. `wire.cmake` does the work:
+
+1. `ppu_layout.py` runs the old lifter on `EBOOT.elf` to get the old boundaries.
+2. `build.py --as-old` translates and compiles the chosen functions (`HOT`: the port's hot list,
+   `ALL`: everything translatable). Each new function is **defined under the old function's own
+   symbol** (the C++ name of `func_XXXXXXXX`, spelt for the target with `--abi msvc|itanium`), so
+   old callers, the function table and the runtime reach it directly, with no thunk.
+3. `ppu_strip.py` removes those functions from copies of the lifted sources; the register-cache
+   and lean-accessor passes and the compiler then see only what is left.
+
+The lean memory accessors are used exactly where the old port uses them: for the functions in its
+list, and only with `PORT_PPU_MEMLEAN=ALL`. Everything else gets the checked accessors.
+
+On an installed copy, `wire_build.ps1 [-Mode ALL|HOT|OFF]` builds into
+`infamous-recomp\build-ppu2-<mode>` with the settings of the normal build and writes a launcher
+`Play inFamous (new PPU <mode>).cmd`. The normal build is not touched. To measure:
+
+```
+powershell -ExecutionPolicy Bypass -File harness\bench\run_bench.ps1 -Scene city -Label ppu2 ^
+    -Exe infamous-recomp\build-ppu2-all\inFamousRecomp.exe
+```
+
+Things to know:
+
+* The new functions are compiled from LLVM IR, so the port's PGO profile does not apply to them;
+  the old functions they replace had it.
+* The wired build uses whatever clang the game build uses (`--any-compiler`). The function tests
+  were run with clang 18.1.3 and 19.1.1.
+* A jump from a new function to an old one is a call followed by the old trampoline drain, so a
+  long chain of tail jumps that alternates between old and new code uses host stack. With `ALL`
+  only 213 functions are old.
+
 ## Tests
 
 ```
@@ -170,6 +208,5 @@ Read this with care:
 
 * Per-callee summaries of which registers a function reads and writes, so that a call only
   writes back and reloads those.
-* Wiring in: build `ppu_table.o` into the game and point the dispatch table at the new functions,
-  first for the hot list only, and measure in the three benchmark scenes.
+* Measure the wired build in the three benchmark scenes.
 * The Windows build (clang-cl) of the IR is untested; the cloud machine has no Windows SDK.

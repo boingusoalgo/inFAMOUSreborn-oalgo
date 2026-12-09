@@ -640,10 +640,10 @@ class Emitter:
             self.o.append(f'  call void @p2t_call(ptr %ctx, i32 {target})')
         elif target in tr.translated:
             tr.new_refs.add(target)
-            self.o.append(f'  call void @{tr.prefix}{target:08X}(ptr %ctx)')
+            self.o.append(f'  call void @{tr.new_sym(target)}(ptr %ctx)')
         else:
             tr.old_refs.add(target)
-            self.o.append(f'  call void @func_{target:08X}(ptr %ctx)')
+            self.o.append(f'  call void @{tr.old_sym(target)}(ptr %ctx)')
             self.drain()
 
     def leave_to(self, target):
@@ -655,11 +655,11 @@ class Emitter:
             o.append('  ret void')
         elif target in tr.translated:
             tr.new_refs.add(target)
-            o.append(f'  musttail call void @{tr.prefix}{target:08X}(ptr %ctx)')
+            o.append(f'  musttail call void @{tr.new_sym(target)}(ptr %ctx)')
             o.append('  ret void')
         else:
             tr.old_refs.add(target)
-            o.append(f'  call void @func_{target:08X}(ptr %ctx)')
+            o.append(f'  call void @{tr.old_sym(target)}(ptr %ctx)')
             self.drain()
             o.append('  ret void')
 
@@ -757,7 +757,7 @@ class Emitter:
         body = o[body_mark:]
         del o[body_mark:]
         # entry: slots, registers read before written, callee-save snapshots
-        head = [f'define void @{tr.prefix}{start:08X}(ptr %ctx) #0 {{', 'entry:']
+        head = [f'define void @{tr.new_sym(start)}(ptr %ctx) #0 {{', 'entry:']
         o_save = self.o
         self.o = pre = []
         entry_live = set(fn.lin[start])
@@ -785,10 +785,12 @@ class Emitter:
 
 
 class Translator:
-    def __init__(self, img, lay, prefix='p2f_', hooks=False, trace=False):
+    def __init__(self, img, lay, prefix='p2f_', hooks=False, trace=False, abi='plain', as_old=False):
         self.img = img
         self.lay = lay
         self.prefix = prefix
+        self.abi = abi              # how the old port's func_XXXXXXXX symbols are spelt (they are C++ functions)
+        self.as_old = as_old        # define the new functions under the old symbols: they replace the old ones
         self.hooks = hooks          # tests: calls and jumps to other functions go to p2t_call / p2t_tail
         self.trace = trace          # tests: p2t_step(ctx, address) with the context right before every instruction
         self.translated = set()
@@ -796,6 +798,18 @@ class Translator:
         self.new_refs = set()
         self.decls = {}
         self.why = {}
+
+    def old_sym(self, addr):
+        """IR name of the old port's void func_XXXXXXXX(ppu_context*)."""
+        n = f'func_{addr:08X}'
+        if self.abi == 'msvc':
+            return f'"?{n}@@YAXPEAUppu_context@@@Z"'
+        if self.abi == 'itanium':
+            return f'_Z{len(n)}{n}P11ppu_context'
+        return n
+
+    def new_sym(self, addr):
+        return self.old_sym(addr) if self.as_old else f'{self.prefix}{addr:08X}'
 
     def lift(self, start):
         """Func ready to emit, or None with the reason in self.why."""
@@ -841,12 +855,12 @@ class Translator:
             o.append('declare void @p2t_tail(ptr, i32)')
             o.append('declare void @p2t_step(ptr, i32)')
         for t in sorted(self.old_refs):
-            o.append(f'declare void @func_{t:08X}(ptr)')
+            o.append(f'declare void @{self.old_sym(t)}(ptr)')
         for t in sorted(self.new_refs - defined):
-            o.append(f'declare void @{self.prefix}{t:08X}(ptr)')
+            o.append(f'declare void @{self.new_sym(t)}(ptr)')
         o.append('')
         o += bodies
-        o.append('attributes #0 = { nounwind }')
+        o.append('attributes #0 = { nounwind uwtable }')   # unwind tables: Windows longjmp (thread exit) walks these frames
         o.append('!1 = !{!"branch_weights", i32 2000, i32 1}')
         o.append('')
         return '\n'.join(o)
@@ -858,8 +872,8 @@ class Translator:
 _G = {}
 
 
-def _init(elf, layout, prefix):
-    _G['tr'] = Translator(Image(elf), load_layout(layout), prefix)
+def _init(elf, layout, prefix, abi='plain', as_old=False):
+    _G['tr'] = Translator(Image(elf), load_layout(layout), prefix, abi=abi, as_old=as_old)
 
 
 def load_layout(path):
@@ -869,6 +883,15 @@ def load_layout(path):
               for k, val in j.get('cs', {}).items()}
     lay.keep_old = set(j.get('keep_old', []))
     return lay
+
+
+def read_list(path):
+    """Function addresses from a file: hex numbers or func_XXXXXXXX names, # comments."""
+    out = set()
+    for line in open(path):
+        for w in line.split('#')[0].split():
+            out.add(int(w[5:] if w.startswith('func_') else w, 16))
+    return out
 
 
 def _check(start):
@@ -882,7 +905,7 @@ def _chunk(job):
     tr = _G['tr']
     tr.translated = translated
     path = os.path.join(out, f'{name}_{idx:03d}.ll')
-    with open(path, 'w') as fh:
+    with open(path, 'w', newline='\n') as fh:
         fh.write(tr.module(starts, f'{name}_{idx:03d}'))
     return path, len(starts)
 
@@ -896,33 +919,52 @@ def main():
     ap.add_argument('--prefix', default='p2f_')
     ap.add_argument('--chunks', type=int, default=16)
     ap.add_argument('--jobs', type=int, default=os.cpu_count() or 1)
-    ap.add_argument('--only', help='file with function addresses (hex, one per line) to translate')
+    ap.add_argument('--only', help='file with the functions to translate (hex addresses or func_XXXXXXXX names)')
+    ap.add_argument('--abi', choices=['plain', 'msvc', 'itanium'], default='plain',
+                    help="how the old port's func_XXXXXXXX symbols are spelt: plain C names, or C++ names "
+                         'as clang-cl (msvc) or clang/gcc (itanium) write them')
+    ap.add_argument('--as-old', action='store_true',
+                    help='define the new functions under the old symbols, so that they replace the old ones '
+                         '(wire-in; the old definitions must be removed with ppu_strip.py)')
+    ap.add_argument('--lean-list', help='functions that go into their own files <name>_lean_NNN.ll '
+                                        '(to be compiled with the lean memory accessors)')
+    ap.add_argument('--exact-chunks', action='store_true',
+                    help='always write exactly --chunks files and one lean file, empty if need be '
+                         '(a build system can then know the file names in advance)')
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     lay = load_layout(a.layout)
     starts = lay.order
     if a.only:
-        want = {int(x, 16) for x in open(a.only).read().split()}
+        want = read_list(a.only)
         starts = [s for s in starts if s in want]
-    with Pool(a.jobs, _init, (a.elf, a.layout, a.prefix)) as pool:
+    lean = read_list(a.lean_list) if a.lean_list else set()
+    with Pool(a.jobs, _init, (a.elf, a.layout, a.prefix, a.abi, a.as_old)) as pool:
         res = pool.map(_check, starts, chunksize=64)
         translated = {s for s, ok, _ in res if ok}
         why = {s: w for s, ok, w in res if not ok}
         tl = sorted(translated)
-        per = max(1, (len(tl) + a.chunks - 1) // a.chunks)
-        jobs = [(i, tl[k:k + per], translated, a.out, a.name) for i, k in enumerate(range(0, len(tl), per))]
+        plain = [s for s in tl if s not in lean]
+        per = max(1, (len(plain) + a.chunks - 1) // a.chunks)
+        parts = [plain[k:k + per] for k in range(0, len(plain), per)]
+        if a.exact_chunks:
+            parts += [[] for _ in range(a.chunks - len(parts))]
+        jobs = [(i, part, translated, a.out, a.name) for i, part in enumerate(parts)]
+        hot = [s for s in tl if s in lean]
+        if hot or (a.exact_chunks and a.lean_list):
+            jobs.append((0, hot, translated, a.out, a.name + '_lean'))
         files = pool.map(_chunk, jobs)
     # the function table: every function of the layout, new where translated
     tab = [f'; {a.name}: function table', '',
            f'%ppu2_func_entry = type {{ i32, ptr }}', '']
+    names = Translator(None, lay, a.prefix, abi=a.abi, as_old=a.as_old)
+    syms = {s: names.new_sym(s) if s in translated else names.old_sym(s) for s in lay.order}
     for s in lay.order:
-        sym = f'{a.prefix}{s:08X}' if s in translated else f'func_{s:08X}'
-        tab.append(f'declare void @{sym}(ptr)')
-    rows = ', '.join(f'%ppu2_func_entry {{ i32 {s}, ptr @{a.prefix}{s:08X} }}' if s in translated else
-                     f'%ppu2_func_entry {{ i32 {s}, ptr @func_{s:08X} }}' for s in lay.order)
+        tab.append(f'declare void @{syms[s]}(ptr)')
+    rows = ', '.join(f'%ppu2_func_entry {{ i32 {s}, ptr @{syms[s]} }}' for s in lay.order)
     tab.append(f'@{a.name}_functions = constant [{len(lay.order) + 1} x %ppu2_func_entry] '
                f'[ {rows}, %ppu2_func_entry zeroinitializer ]')
-    with open(os.path.join(a.out, f'{a.name}_table.ll'), 'w') as fh:
+    with open(os.path.join(a.out, f'{a.name}_table.ll'), 'w', newline='\n') as fh:
         fh.write('\n'.join(tab) + '\n')
     reasons = {}
     for s, w in why.items():
