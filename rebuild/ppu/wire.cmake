@@ -77,6 +77,10 @@ else()
     set(_p2_chunks 16)
 endif()
 list(APPEND _p2_args --chunks ${_p2_chunks})
+set(PORT_PPU2_SUMMARIES ON CACHE BOOL "PORT_PPU2: per-callee register summaries (OFF: write back and reload every register around every call)")
+if(NOT PORT_PPU2_SUMMARIES)
+    list(APPEND _p2_args --no-summaries)
+endif()
 set(_p2_deps "")
 # The lean memory accessors go where the old port puts them: its own list, and only in the mode that
 # makes the runtime check at start-up that they are valid.

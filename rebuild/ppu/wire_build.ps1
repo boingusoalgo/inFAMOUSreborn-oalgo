@@ -11,6 +11,8 @@
   -Mode ALL   every function the translator handles (default)
   -Mode HOT   only the port's hot-function list (infamous-recomp\tools\v243A_mem_hot.txt)
   -Mode OFF   the old code, built the same way into its own folder: the fair thing to compare with
+  -Out NAME   build into infamous-recomp\NAME instead (no launcher is written)
+  -NoSummaries  the translation without the per-callee register summaries, to compare against
 
   The build goes to infamous-recomp\build-ppu2-<mode> with the same settings as build-install (read
   from its CMakeCache.txt). The launcher "Play inFamous (new PPU <mode>).cmd" is a copy of
@@ -19,7 +21,9 @@
 param(
   [string]$Install = "",
   [ValidateSet("ALL", "HOT", "OFF")][string]$Mode = "ALL",
-  [int]$Jobs = 0
+  [int]$Jobs = 0,
+  [string]$Out = "",          # build folder name under infamous-recomp (default build-ppu2-<mode>); with it no launcher is written
+  [switch]$NoSummaries        # translate without the per-callee register summaries (to compare)
 )
 $ErrorActionPreference = "Stop"
 if (-not $Install) { $Install = Join-Path $PSScriptRoot "..\.." }
@@ -47,6 +51,7 @@ foreach ($k in $cache.Keys) {
   if ($keep -and $cache[$k] -ne "") { $defs += "-D$k=$($cache[$k])" }
 }
 $defs += "-DPORT_PPU2=$Mode"
+$defs += "-DPORT_PPU2_SUMMARIES=" + $(if ($NoSummaries) { "OFF" } else { "ON" })
 
 # the Visual Studio build environment, as Setup uses it
 $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
@@ -60,7 +65,7 @@ if (Test-Path $vswhere) {
   }
 }
 
-$buildName = "build-ppu2-" + $Mode.ToLower()
+$buildName = if ($Out) { $Out } else { "build-ppu2-" + $Mode.ToLower() }
 $build = Join-Path $port $buildName
 $log = Join-Path $port "$buildName.log"
 if ($Jobs -le 0) { $Jobs = [Math]::Max(2, [Environment]::ProcessorCount - 2) }
@@ -75,7 +80,9 @@ $ErrorActionPreference = "Stop"
 
 # launcher: the normal one, pointed at the new exe
 $play = Join-Path $Install "Play inFamous.cmd"
-if (Test-Path $play) {
+if ($Out) {
+  Write-Host "Build OK: $build\inFamousRecomp.exe"
+} elseif (Test-Path $play) {
   $name = if ($Mode -eq "OFF") { "Play inFamous (old PPU rebuilt).cmd" } else { "Play inFamous (new PPU $Mode).cmd" }
   $out = Join-Path $Install $name
   $enc = [Text.Encoding]::Default
