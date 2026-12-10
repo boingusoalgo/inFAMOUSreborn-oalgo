@@ -4055,7 +4055,7 @@ static DWORD WINAPI main_core_thread(LPVOID)
     }
     return 0;
 }
-static int mc_reserve_for_current_thread(const char* who, int abph, int abx);
+static int mc_reserve_for_current_thread(const char* who, int abph, int abx, int minc = -1);
 static void ps3_main_core_start(void)
 {
     const char* e = getenv("PS3_MAIN_CORE");
@@ -4076,15 +4076,21 @@ extern "C" void ps3_audio_core_claim(void)
     /* v219f: several reservations can coexist now (was: skipped while PS3_MAIN_CORE held the only one) */
     mc_reserve_for_current_thread("the audio mixer (SPURS inst1 kernel, w3)", 999, 0);   /* no A/B phase lifts it */
 }
-/* v219f PS3_FIFO_CORE (default 0 until measured; 1 = on): a physical core of its own for the RSX FIFO thread.
+/* v249 PS3_FIFO_CORE (default ON since v249; 0 = off): a physical core of its own for the RSX FIFO thread.
+ * v249: on by default, gated by its own PS3_FIFO_CORE_MIN_CPUS (default 16) instead of PS3_MAINCORE_MIN_CPUS (20):
+ * 9800X3D (16 logical CPUs), main build, 2-round screen vs no reservation: idle +8.1 %, city +12.7 %, fight -1.2 %
+ * (noise), FIFO fence wait -70..96 %; main / audio / main+FIFO reservations lost (harness/bench/baselines/2026-12-10-fifo-core.md).
+ * v219f text: a physical core of its own for the RSX FIFO thread.
  * b001/perf218: the main thread's frame-begin fence wait (15-34 % of it) is the FIFO thread still walking, and the
  * FIFO thread shares its P-core's SMT sibling with spinning SPU lanes. ABX 0x2000000 lifts it (in-run A/B).
  * Called by the FIFO thread itself (rsx_d3d12_backend.c render_frame, once). */
 extern "C" void ps3_fifo_core_claim(void)
 {
     const char* e = getenv("PS3_FIFO_CORE");
-    if (!e || *e != '1') { fprintf(stderr, "[MAINCORE] FIFO core off (PS3_FIFO_CORE=1 = reserve one)\n"); return; }
-    mc_reserve_for_current_thread("the RSX FIFO thread", 999, 0x2000000);
+    if (e && *e == '0') { fprintf(stderr, "[MAINCORE] FIFO core off (PS3_FIFO_CORE=0)\n"); return; }
+    const char* m = getenv("PS3_FIFO_CORE_MIN_CPUS");
+    int minc = (m && *m) ? atoi(m) : 16; if (minc < 0) minc = 0;
+    mc_reserve_for_current_thread("the RSX FIFO thread", 999, 0x2000000, minc);
 }
 /* v233C RF_CORE (default 0; 1 = on): the 4th reservation slot for the D3D12 render thread (RF_ASYNC). [REFPOLL]:
  * the main thread's frame-begin fence wait is ~75 % "FIFO thread waits for the render thread", and the render thread
@@ -4103,7 +4109,7 @@ extern "C" void ps3_render_core_claim(void)
         fprintf(stderr, "[MAINCORE] v233C render core: A/B, reserved only in PS3_AB phases of parity %d (RF_CORE_PHASE)\n", par);
     }
 }
-static int mc_reserve_for_current_thread(const char* who, int abph, int abx)
+static int mc_reserve_for_current_thread(const char* who, int abph, int abx, int minc)
 {
     if (s_mc_n >= MC_N) return 0;
     typedef BOOL (WINAPI *GSCSI)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
@@ -4119,7 +4125,9 @@ static int mc_reserve_for_current_thread(const char* who, int abph, int abx)
     { static int s_minc = -1;
       if (s_minc < 0) { const char* e = getenv("PS3_MAINCORE_MIN_CPUS"); s_minc = (e && *e) ? atoi(e) : 20; if (s_minc < 0) s_minc = 0; }
       const int ncpu = (int)__builtin_popcountll((unsigned long long)pm);
-      if (ncpu < s_minc) { fprintf(stderr, "[MAINCORE] v242B not used for %s: %d logical CPUs in the affinity < PS3_MAINCORE_MIN_CPUS %d\n", who, ncpu, s_minc); return 0; } }
+      const int lim = minc >= 0 ? minc : s_minc;   /* v249: the FIFO slot passes its own minimum (PS3_FIFO_CORE_MIN_CPUS) */
+      if (ncpu < lim) { fprintf(stderr, "[MAINCORE] v242B not used for %s: %d logical CPUs in the affinity < %s %d\n", who, ncpu,
+                                minc >= 0 ? "PS3_FIFO_CORE_MIN_CPUS" : "PS3_MAINCORE_MIN_CPUS", lim); return 0; } }
     ULONG len = 0; gs(NULL, 0, &len, GetCurrentProcess(), 0);
     unsigned char* buf = (unsigned char*)malloc(len ? len : 1);
     if (!buf || !gs((PSYSTEM_CPU_SET_INFORMATION)buf, len, &len, GetCurrentProcess(), 0)) { free(buf); fprintf(stderr, "[MAINCORE] unavailable\n"); return 0; }
