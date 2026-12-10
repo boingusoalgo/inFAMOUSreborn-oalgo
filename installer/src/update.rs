@@ -989,8 +989,11 @@ mod manifest_tests {
             "PGO profile must be published"
         );
         // v250: the LLVM 23 profile is probed first; the LLVM 19 one stays as the fallback.
-        assert!(m.build_configure.iter().any(|arg| arg.starts_with("-DPORT_PGO_PROFILE=")
-            && arg.contains("pgo/infamous-llvm23.profdata;")));
+        assert!(m
+            .build_configure
+            .iter()
+            .any(|arg| arg.starts_with("-DPORT_PGO_PROFILE=")
+                && arg.contains("pgo/infamous-llvm23.profdata;")));
         assert!(
             crate::util::any_match(&m.export_keep, "installer/pgo/infamous-llvm23.profdata"),
             "LLVM 23 PGO profile must be published"
