@@ -35,6 +35,9 @@ The game's code is not in this repository. Everything below takes paths to an in
   loads at entry only what it reads before writing, and writes back only what it changed and
   something outside can see: before a call, before an exit. After a call it reloads only what it
   goes on to read.
+* **Calls know their callee** (see "Register summaries at calls" below): around a call to a
+  translated function only the registers that function can touch are written back, and only the
+  ones it can change are reloaded.
 * **Same interface as the old code.** A translated function is `void p2f_XXXXXXXX(ppu_context*)`,
   the same shape as the old `func_XXXXXXXX`, with the context complete at every call and return.
   So old and new functions can be mixed freely, one function at a time, and the old dispatcher,
@@ -55,6 +58,57 @@ does. The translator reproduces among others: no summary-overflow bit from compa
 truncated to 32 bits by `mtctr`/`bdnz`, `ld r2,N(r1)` after a call restoring the fixed TOC, the
 callee-save snapshots the old lifter inserts (taken from the lifter's own decisions, not
 re-derived), the fixed-point conversions ignoring their scale, and the old float rules below.
+
+### Register summaries at calls
+
+For every translated function the translator works out two sets of registers:
+
+* **accessed**: what the function, or anything it calls, may read or write in the context;
+* **changed**: what may hold another value when it returns.
+
+A caller writes back only its changed registers that the callee accesses, keeps the rest in its
+locals over the call, and reloads only what the callee changes. The callee is not touched by
+this: it still reads the context on entry and writes everything it changed before it returns, so
+old code, the function table and the runtime call it as before.
+
+The sets are built from the instructions, not from the PowerPC calling convention:
+
+* accessed is every register an instruction of the function names, plus the accessed set of
+  every function it calls or leaves to;
+* changed is every register it writes, plus what its callees change, minus the registers it
+  **puts back**. The old lifter takes a snapshot of each callee-saved register at entry and turns
+  the epilogue's reloads into copies of that snapshot (18,282 of the functions have such
+  snapshots). A register whose restore-from-snapshot is passed on every path to every exit holds
+  its entry value again, whatever the function and its callees did in between.
+* an indirect call, a syscall, an import, a function left to the old code or a jump table's
+  default arm count as touching and changing everything. So a function that makes an indirect
+  call still keeps the registers it puts back, but changes all others.
+
+Recursion is solved as a least fixed point over the whole program. On the EU disc the average
+function accesses 74 and changes 69 of the 107 registers (32 integer, 32 float, 32 vector, 8
+condition fields, XER, LR, CTR); 17,115 of 27,092 reach an indirect call and so access everything,
+but r25 to r31 are changed by only 10 to 35% of the functions.
+
+**No reload for a register that is only waiting to be written back.** Before, a register a
+callee may change was reloaded after the call whenever some later write-back (at the next call
+or at the exit) could include it, even if no instruction read it again: the write-back stores
+what may have changed on *some* path, so the local had to be right on *every* path. Now such a
+register is left "stale" after the call (the context holds its value, the local does not), and
+where a stale path joins a path on which the register is waiting to be written back, that path
+writes it back on the joining edge. A write-back then never includes a stale local, and the
+reload and the second store are gone. If the joining edge is inside a loop and the call is
+outside it, the write-back would run on every turn, so that call keeps the old rule for that
+register. This part does not depend on the summaries; it also applies to indirect calls.
+
+Counted over the 284 hot functions (1,546 calls): registers reloaded after calls 20,343 before,
+14,397 with the summaries, 6,696 with both; registers written back before calls 21,527, 19,593,
+15,641. Over the whole program reloads go from 532,087 to 203,011.
+
+Limits, on purpose: only translated callees have summaries (with `PORT_PPU2=HOT` most callees are
+old code and nothing is gained), the stack pointer counts as changed by any function that moves
+it, and leaving to another function still writes everything back. `--no-summaries` on
+`ppu_xlate.py`, `build.py`, the tests and the benchmark gives the code as it was before (no
+summaries, reload as before).
 
 ### Float and vector accuracy, NaN checks
 
@@ -152,7 +206,15 @@ For every translated function the old C and the new translation are compiled int
 run from the same random register and memory states (16 per function, biased towards pointers,
 small numbers and special float values). Every guest call is intercepted, its register state
 hashed and the registers scrambled the same way for both sides; every store is logged. The two
-sides must produce the same sequence of calls and stores and the same final context. On a
+sides must produce the same sequence of calls and stores and the same final context.
+
+With the register summaries the new code no longer has every register in the context at a call,
+so the intercepted call follows the callee's summary on both sides: it hashes the registers the
+callee accesses and scrambles the ones it changes. The summary of the tested function itself is
+checked against the old code on every state: a register outside its changed set must come out
+as it went in, and a second run of the old and of the new function, with other values in every
+register outside its accessed set, must do exactly the same. Summaries made wrong on purpose
+(a register dropped from either set) fail in a quarter to more than half of the functions. On a
 difference the runner re-runs with a per-instruction trace and names the first instruction where
 the registers part.
 
@@ -194,6 +256,15 @@ clang 18.1.3, 4-core cloud VM, 4 states per function, 276 functions timed:
 
 31 functions are more than 5% slower than the old code (worst 0.48), 197 more than 5% faster.
 
+`--vs-no-summaries` times the translation against itself built with `--no-summaries` (the "old"
+columns are then the translation as it was before). Three runs (seeds 1 to 3): geometric mean
+1.02 each time, 61 to 68 functions more than 5% faster and 27 to 38 more than 5% slower; the same
+comparison of the old translation with itself gives 1.00 with 17 and 21. The summed time is
+not usable here: two functions make up most of it and vary by 30% between runs. The callees are
+empty in this benchmark, so it shows only the caller's side: fewer stores and loads around a
+call. Single functions move by up to 30% either way on changes of a few instructions (register
+allocation and code placement), which is why only the mean is quoted.
+
 Read this with care:
 
 * The states are made up and the callees are empty. It measures the function bodies only.
@@ -206,7 +277,9 @@ Read this with care:
 
 ## Next
 
-* Per-callee summaries of which registers a function reads and writes, so that a call only
-  writes back and reloads those.
-* Measure the wired build in the three benchmark scenes.
+* Measure the wired build with the register summaries in the three benchmark scenes (the
+  isolated benchmark cannot show what a call costs in the game).
+* Callees that reach an indirect call count as changing every register they do not put back
+  themselves; that is where most of the remaining reloads of r14 to r31 come from. Showing that
+  no function and no runtime call changes them would remove those too.
 * The Windows build (clang-cl) of the IR is untested; the cloud machine has no Windows SDK.

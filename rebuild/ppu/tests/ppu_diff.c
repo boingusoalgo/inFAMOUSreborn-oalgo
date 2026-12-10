@@ -273,9 +273,15 @@ static void hook(int tag, uint64_t what, ppu2_context* c, const p2t_summary* s) 
     scramble(c, s->chg);
 }
 void p2t_call(ppu2_context* c, uint32_t target) { hook('L', target, c, summary(target)); }
-void p2t_tail(ppu2_context* c, uint32_t target) { ev('T', target, ctx_hash(c)); if (dbg_at == (int)ev_count) memcpy(dbg_ctx[dbg_side], c, sizeof *c); }
+/* Leaving to another function: the whole context is right here and is compared at the end of the
+   run anyway; the event records the registers the tested function may touch, so that a run from
+   other values in the remaining registers gives the same events. */
+static const uint64_t* tail_mask = sum_all.acc;
+static int stepped;
+void p2t_tail(ppu2_context* c, uint32_t target) { ev('T', target, ctx_hash_of(c, tail_mask)); if (dbg_at == (int)ev_count) memcpy(dbg_ctx[dbg_side], c, sizeof *c); }
 static uint32_t step_addr, step_prev, dbg_step;
 void p2t_step(ppu2_context* c, uint32_t addr) {
+    stepped = 1;
     ev('s', addr, ctx_hash(c));
     if (dbg_at == (int)ev_count) { memcpy(dbg_ctx[dbg_side], c, sizeof *c); dbg_step = step_addr; }
     step_addr = addr;
@@ -368,6 +374,8 @@ int main(int argc, char** argv) {
             uint64_t s = seed * 1000003ull + T->addr * 31ull + it;
             rng_s = s; rnd_ctx(&init);
             dbg_at = -1;
+            const p2t_summary* S = summary(T->addr);
+            tail_mask = S->acc; stepped = 0;
             int ra = run(T->oldf, &a, &init, s);
             uint64_t ha = ev_hash; unsigned ca = ev_count;
             int rb = run(T->newf, &b, &init, s);
@@ -406,8 +414,7 @@ int main(int argc, char** argv) {
                     dbg_at = -1;
                 }
             } else d = first_diff(&a, &b, buf);
-            const p2t_summary* S = summary(T->addr);
-            if (!d && S != &sum_all) {
+            if (!d && S != &sum_all && !stepped) {
                 /* the summary against the old code. Registers it does not change: */
                 static ppu2_context e, init2, a2;
                 char b2[200];

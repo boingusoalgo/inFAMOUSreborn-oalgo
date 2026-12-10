@@ -160,6 +160,7 @@ def build_batch(name, addrs, trace):
     os.makedirs(work, exist_ok=True)
     tr = Translator(_W['img'], _W['lay'], hooks=True, trace=trace)
     tr.summaries = _W['summaries']
+    tr.lazy = not a.no_summaries
     src, ok = old_source(addrs, _W['idx'], _W['preamble'], tr.prefix, tr.lay, trace, a.canon_nan, tr.summaries)
     with open(os.path.join(work, 'old.cpp'), 'w', encoding='latin-1') as fh:
         fh.write(src)

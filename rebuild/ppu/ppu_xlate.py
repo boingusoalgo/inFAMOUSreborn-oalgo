@@ -425,34 +425,117 @@ class Func:
                             n.acc = regs_of(acc)
                         if chg != ALL_REGS:
                             n.chg = regs_of(chg)
-        # forward: registers that may differ from the context
-        din = {b: set() for b in order}
-        dterm = {}
+        succs = {b: self.succs(b) for b in order}
+        allsync = {r for r in REG_LIST}
+
+        # 1. backward: registers whose value an instruction still reads (not counting write-backs)
+        tin = {b: set() for b in order}
+        tafter = {}                                  # sync node -> registers read after it
         changed = True
         while changed:
             changed = False
-            for bs in order:
-                d = set(din[bs])
-                for n in self.nodes[bs]:
-                    if n.kind == 'sync':
-                        if n.acc is None:
-                            n.dirty = set(d)
-                            d = set()
-                        else:                      # the callee never looks at the rest: it stays local
-                            n.dirty = d & n.acc
-                            d = d - n.acc
-                    else:
-                        d |= {r for r in n.defs if synced(r)}
+            for bs in reversed(order):
                 t = self.term[bs]
+                live = set()
+                for s in succs[bs]:
+                    live |= tin[s]
                 if t[1] is not None:
-                    d |= cond_regs(t[1])[1]
-                dterm[bs] = d
-                for s in self.succs(bs):
-                    if not d <= din[s]:
-                        din[s] |= d
-                        changed = True
+                    live |= cond_regs(t[1])[0]
+                if t[0] == 'switch':
+                    live.add('ctr')
+                for n in reversed(self.nodes[bs]):
+                    if n.kind == 'sync':
+                        tafter[id(n)] = live & allsync
+                        if n.info[0] != 'step':
+                            live = live - (allsync if n.chg is None else n.chg)
+                    else:
+                        live = (live - {r for r in n.defs if r not in n.use}) | n.use
+                if live != tin[bs]:
+                    tin[bs] = live
+                    changed = True
+
+        # 2. forward: "stale" registers. After a call that may change a register nobody reads
+        # again, the register is not reloaded: its local is then not valid, the context is.
+        # (Before, such a register was reloaded whenever a later write-back on some other path
+        # could include it.) Where a stale path meets a path on which the register is waiting
+        # to be written back, that path writes it back on the edge (self.flush), so that a
+        # write-back never stores a stale local. Such an edge inside a loop would write back on
+        # every turn for a call made once outside the loop; the calls outside that loop then
+        # keep the old rule for that register: reload after the call.
+        lazy = self.tr.lazy
+        eager = set()                                # (sync node, register): reload as before
+        comp = self.loops(order, succs)
+        while True:
+            sin = {b: set() for b in order}
+            changed = True
+            while changed:
+                changed = False
+                for bs in order:
+                    st = set(sin[bs])
+                    for n in self.nodes[bs]:
+                        if n.kind == 'sync':
+                            if n.info[0] != 'step':
+                                chg = allsync if n.chg is None else n.chg
+                                if lazy:
+                                    st |= {r for r in chg if (id(n), r) not in eager}
+                                st -= tafter[id(n)]
+                        else:
+                            st -= n.defs
+                    t = self.term[bs]
+                    if t[1] is not None:
+                        st -= cond_regs(t[1])[1]
+                    for s in succs[bs]:
+                        if not st <= sin[s]:
+                            sin[s] |= st
+                            changed = True
+            # forward: registers that may differ from the context
+            din = {b: set() for b in order}
+            dterm = {}
+            changed = True
+            while changed:
+                changed = False
+                for bs in order:
+                    d = din[bs] - sin[bs]
+                    for n in self.nodes[bs]:
+                        if n.kind == 'sync':
+                            if n.acc is None:
+                                n.dirty = set(d)
+                                d = set()
+                            else:                      # the callee never looks at the rest: it stays local
+                                n.dirty = d & n.acc
+                                d = d - n.acc
+                        else:
+                            d |= {r for r in n.defs if synced(r)}
+                    t = self.term[bs]
+                    if t[1] is not None:
+                        d |= cond_regs(t[1])[1]
+                    dterm[bs] = d
+                    for s in succs[bs]:
+                        if not d <= din[s]:
+                            din[s] |= d
+                            changed = True
+            flush = {}
+            for bs in order:
+                for s in succs[bs]:
+                    f = dterm[bs] & sin[s]
+                    if f:
+                        flush[(bs, s)] = f
+            more = set()
+            for (p, s), f in flush.items():
+                if comp[p] != comp[s]:
+                    continue                           # not in a loop
+                for bs in order:
+                    if comp[bs] == comp[p]:
+                        continue
+                    for n in self.nodes[bs]:
+                        if n.kind == 'sync' and n.info[0] != 'step':
+                            more |= {(id(n), r) for r in f if n.chg is None or r in n.chg}
+            if more <= eager:
+                break
+            eager |= more
         self.dterm = dterm
-        # backward: registers whose local value is still needed
+        self.flush = flush
+        # 3. backward: registers whose local value is still needed, write-backs included
         lin = {b: set() for b in order}
         self.lout = {}
         changed = True
@@ -461,8 +544,9 @@ class Func:
             for bs in reversed(order):
                 t = self.term[bs]
                 live = set()
-                for s in self.succs(bs):
+                for s in succs[bs]:
                     live |= lin[s]
+                    live |= flush.get((bs, s), set())
                 self.lout[bs] = set(live)
                 if self.exits(bs):
                     live |= dterm[bs]
@@ -484,6 +568,42 @@ class Func:
                     lin[bs] = live
                     changed = True
         self.lin = lin
+
+    @staticmethod
+    def loops(order, succs):
+        """block -> number of its strongly connected component (blocks of one loop nest share one;
+        a block in no loop has a number of its own, also when it jumps to itself: that case is
+        told apart by the caller comparing the two ends of an edge)."""
+        index, low, comp, stack, on = {}, {}, {}, [], set()
+        count = [0]
+        for root in order:
+            if root in index:
+                continue
+            work = [(root, iter(succs[root]))]
+            index[root] = low[root] = len(index)
+            stack.append(root); on.add(root)
+            while work:
+                v, it = work[-1]
+                for w in it:
+                    if w not in index:
+                        index[w] = low[w] = len(index)
+                        stack.append(w); on.add(w)
+                        work.append((w, iter(succs[w])))
+                        break
+                    if w in on:
+                        low[v] = min(low[v], index[w])
+                else:
+                    work.pop()
+                    if work:
+                        low[work[-1][0]] = min(low[work[-1][0]], low[v])
+                    if low[v] == index[v]:
+                        while True:
+                            w = stack.pop(); on.discard(w)
+                            comp[w] = count[0]
+                            if w == v:
+                                break
+                        count[0] += 1
+        return comp
 
     def facts(self):
         """What the summary of this function is built from (see solve_summaries):
@@ -808,6 +928,21 @@ class Emitter:
             self.drain()
             o.append('  ret void')
 
+    def edge(self, bs, tgt):
+        """Label for the jump from block bs to block tgt (through a write-back where one is due)."""
+        if (bs, tgt) not in self.fn.flush:
+            return f'%L{tgt:08X}'
+        if (bs, tgt) not in self.edges:
+            self.edges.append((bs, tgt))
+        return f'%F{bs:08X}_{tgt:08X}'
+
+    def edge_blocks(self):
+        for bs, tgt in self.edges:
+            self.o.append(f'F{bs:08X}_{tgt:08X}:')
+            self.store_regs(self.fn.flush[(bs, tgt)])
+            self.o.append(f'  br label %L{tgt:08X}')
+        self.edges = []
+
     def sync(self, node):
         kind, tgt, addr = node.info
         o = self.o
@@ -832,7 +967,9 @@ class Emitter:
         fend = lay.funcs[start]
         body_mark = len(o)
         # body
+        self.edges = []
         for bs in sorted(fn.blocks):
+            self.edge_blocks()
             o.append(f'L{bs:08X}:')
             for node in fn.nodes[bs]:
                 if node.kind == 'sync':
@@ -845,14 +982,14 @@ class Emitter:
             nxt = fn.next_addr(bs)
             dirty = fn.dterm[bs]
             if kind == 'fall':
-                o.append(f'  br label %L{tgt:08X}')
+                o.append(f'  br label {self.edge(bs, tgt)}')
                 continue
             if kind == 'goto':
                 if cond is None:
-                    o.append(f'  br label %L{tgt:08X}')
+                    o.append(f'  br label {self.edge(bs, tgt)}')
                 else:
                     cv = self.cond(cond)
-                    o.append(f'  br i1 {cv}, label %L{tgt:08X}, label %L{nxt:08X}')
+                    o.append(f'  br i1 {cv}, label {self.edge(bs, tgt)}, label {self.edge(bs, nxt)}')
                 continue
             if kind == 'switch':
                 self.regs.add('ctr')
@@ -862,7 +999,7 @@ class Emitter:
                 arms, outside = [], []
                 for case in tgt:
                     if start <= case < fend:
-                        arms.append(f'i32 {case}, label %L{case:08X}')
+                        arms.append(f'i32 {case}, label {self.edge(bs, case)}')
                     else:
                         arms.append(f'i32 {case}, label %X{bs:08X}_{case:08X}')
                         outside.append(case)
@@ -880,7 +1017,7 @@ class Emitter:
             # everything else leaves the function, perhaps conditionally
             if cond is not None:
                 cv = self.cond(cond)
-                o.append(f'  br i1 {cv}, label %X{bs:08X}, label %L{nxt:08X}')
+                o.append(f'  br i1 {cv}, label %X{bs:08X}, label {self.edge(bs, nxt)}')
                 o.append(f'X{bs:08X}:')
             self.store_regs(dirty)
             if kind in ('ret', 'end'):
@@ -899,6 +1036,7 @@ class Emitter:
                 o.append('  ret void')
             else:
                 raise Unsupported(kind)
+        self.edge_blocks()
         body = o[body_mark:]
         del o[body_mark:]
         # entry: slots, registers read before written, callee-save snapshots
@@ -939,6 +1077,7 @@ class Translator:
         self.hooks = hooks          # tests: calls and jumps to other functions go to p2t_call / p2t_tail
         self.trace = trace          # tests: p2t_step(ctx, address) with the context right before every instruction
         self.translated = set()
+        self.lazy = True            # no reload after a call for a register that is only written back later
         self.summaries = {}         # function -> (registers it may read or write, registers it may change)
         self.old_refs = set()
         self.new_refs = set()
@@ -1126,7 +1265,8 @@ def _chunk(job):
     idx, starts, translated, out, name, summaries = job
     tr = _G['tr']
     tr.translated = translated
-    tr.summaries = summaries
+    tr.summaries = summaries or {}
+    tr.lazy = summaries is not None
     path = os.path.join(out, f'{name}_{idx:03d}.ll')
     with open(path, 'w', newline='\n') as fh:
         fh.write(tr.module(starts, f'{name}_{idx:03d}'))
@@ -1170,7 +1310,7 @@ def main():
         translated = {s for s, ok, _ in res if ok}
         why = {s: w for s, ok, w in res if not ok}
         tl = sorted(translated)
-        summaries = {} if a.no_summaries else compute_summaries(pool, translated)
+        summaries = None if a.no_summaries else compute_summaries(pool, translated)
         if summaries:
             print(f'{a.name}: {summary_stats(summaries)}')
         plain = [s for s in tl if s not in lean]
