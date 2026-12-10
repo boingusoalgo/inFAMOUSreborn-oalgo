@@ -31,10 +31,12 @@ param(
   [int]$ReadyTimeout = 300,
   [int]$HangSeconds = 60,
   [int]$Screenshots = 0,
+  [string]$GameEnv = "",   # extra game settings for every run: "KEY=VALUE;KEY=VALUE" (see run_bench.ps1 -GameEnv)
   [string]$Python = "python"
 )
 $ErrorActionPreference = "Stop"
-$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$Scenes = @($Scenes | ForEach-Object { $_ -split "," } | ForEach-Object { $_.Trim() } | Where-Object { $_ })   # "a,b" through powershell -File is one string
+$here =Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = (Resolve-Path (Join-Path $here "..\..")).Path
 if (-not $Out) { $Out = Join-Path $repo "bench-results" }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
@@ -66,6 +68,7 @@ foreach ($j in $jobs) {
   if ($Exe) { $a += @("-Exe", (Resolve-Path $Exe).Path) }
   if ($Affinity) { $a += @("-Affinity", $Affinity) }
   if ($Screenshots -gt 0) { $a += @("-Screenshots", $Screenshots) }
+  if ($GameEnv) { $a += @("-GameEnv", $GameEnv) }
   Write-Host ""
   Write-Host "=== $($j.scene) ($($j.profile), $($j.repeat) run(s)) ==="
   $ts = Get-Date

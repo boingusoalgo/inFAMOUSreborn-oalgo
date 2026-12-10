@@ -2262,6 +2262,7 @@ static u32 v242a_serial_mask(void)
  *     apply only the components in V242A_LITE_BITS (hex, default 12 = audio nap + no EF pre-spin), i.e. the ones that
  *     save CPU without sitting on the critical path. Lean off + lite off = old behaviour exactly. */
 static struct v242a_sw s_v242a_lite = { "V242A_LITE", -2, -1 }, s_v242a_audkeep = { "V242A_AUDKEEP", -2, -1 };
+static struct v242a_sw s_v247a_hotkeep = { "V247A_HOTKEEP", -2, -1 };
 static int v242a_lean_bit(int bit)
 {
     static int s_lb = -1, s_lite = -1;
@@ -2278,6 +2279,17 @@ static int v242a_lean_bit(int bit)
         if (bit == 0x02 && (s_lb & 0x02)) {
             static int s_ak = -1; if (s_ak < 0) { const char* e = getenv("V242A_AUDKEEP_CPUS"); s_ak = (e && *e) ? atoi(e) : 14; }
             if (v242a_ncpu_cached() >= s_ak && v242a_feat(&s_v242a_audkeep, 1)) return 0;
+        }
+        /* v247A V247A_HOTKEEP (default 1 = on for >= V247A_HOTKEEP_CPUS (16) CPUs; 0 = off; _PHASE A/B): with lean on a
+         * 16-CPU machine the hot workloads' lanes keep their v147 hot-poll spin. The lean threshold was tuned on a
+         * 28-CPU hybrid PC held to 16 CPUs by its affinity mask; on a real 8C/16T Ryzen 7 9800X3D the missing hot poll
+         * was the whole cost of lean: the w6 / w2 job lists hand out one short job after another, and a lane that
+         * naps between them adds its wake-up to every job. City scene, 2 interleaved runs each: all of lean 84.1 fps,
+         * SPU job wait 6.31 ms per frame; lean without component 04 93.8 fps, 4.25 ms; lean off 95.3 fps, 4.21 ms. The
+         * other components (01, 08, 20) changed nothing measurable there, so they stay and keep their CPU saving. */
+        if (bit == 0x04 && (s_lb & 0x04)) {
+            static int s_hk = -1; if (s_hk < 0) { const char* e = getenv("V247A_HOTKEEP_CPUS"); s_hk = (e && *e) ? atoi(e) : 16; }
+            if (v242a_ncpu_cached() >= s_hk && v242a_feat(&s_v247a_hotkeep, 1)) return 0;
         }
         return (s_lb & bit) != 0;
     }
