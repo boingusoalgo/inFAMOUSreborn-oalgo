@@ -14202,12 +14202,15 @@ static inline int swd_on(void)
         { const char* v = getenv("VC_SWD_VERIFY"); if (v && atoi(v) >= 1) s_swd_ver = atoi(v); }
         { const char* ph = getenv("VC_SWD_PHASE"); if (ph && *ph) s_swd_phase = atoi(ph) & 1; }   /* v243C */
         (void)vc_fk_active();   /* allocates the identity memo */
-        if ((e && *e == '1') && s_vc_fk) {   /* v220c: opt-in (b026c / b027: neutral) */
+        /* v220c: was opt-in (b026c / b027: neutral while the main thread was the bound). v248: default ON -- after the
+         * PPU translator and V247A_HOTKEEP the FIFO walk is the bound, and the 22 MB/frame XXH3 re-hash of unchanged
+         * batches was ~8 % of that thread. VC_SWD=0 = old (hash every batch). */
+        if (!(e && *e == '0') && s_vc_fk) {
             u32* g = (u32*)calloc(1u << 20, sizeof(u32));
             if (g) { extern void (*g_vc_put_note)(u32 ea, u32 size);
                      s_swd_gen = g; MemoryBarrier(); g_vc_put_note = rsx_vc_note_spu_put; }
         }
-        fprintf(stderr, "[VC_SWD] v220 software page-dirty map (SPU PUT stamps) instead of hashing unchanged batches: %s, verify every %d frames (VC_SWD=1 = on; v221C: no ABX bit)%c",
+        fprintf(stderr, "[VC_SWD] v220 software page-dirty map (SPU PUT stamps) instead of hashing unchanged batches: %s, verify every %d frames (v248: default on, VC_SWD=0 = off; v221C: no ABX bit)%c",
                 s_swd_gen ? "ON" : "off", s_swd_ver, 10);
     }
     return s_swd_gen != NULL;   /* v221C: ABX 0x100000 now belongs to DCOAL (cellGcmSys.c); VC_SWD=1 alone switches this on */
@@ -15101,13 +15104,14 @@ static int drw_active(void)
         { const char* b = getenv("DRW_BIT"); if (b && *b) s_drw_bit = (int)strtoul(b, NULL, 16); }
         { const char* ph = getenv("DRW_PHASE"); if (ph && *ph) s_drw_phase = atoi(ph) & 1; }   /* v243C */
         const int sw = swd_on();
-        if (e && *e == '1' && sw && !vcw_active()) {
+        /* v248: default ON (DRW=0 = off) together with VC_SWD; still needs VC_SWD on and VC_ASYNC off. */
+        if (!(e && *e == '0') && sw && !vcw_active()) {
             s_drw = (DrwEnt*)calloc(DRW_N, sizeof(DrwEnt));
             s_drwr = (DrwRun*)calloc(DRWR_N, sizeof(DrwRun));
             if (s_drw && s_drwr) s_drw_on = 1;
         }
-        fprintf(stderr, "[DRW] v223 per-draw replay memo: %s (DRW=1 + VC_SWD=1 = on, VC_ASYNC must be off; ABX 0x%X = off)%s%c",
-                s_drw_on ? "ON" : (e && *e == '1') ? (sw ? "OFF (VC_ASYNC is on / alloc failed)" : "OFF (needs VC_SWD=1)") : "off",
+        fprintf(stderr, "[DRW] v223 per-draw replay memo: %s (v248: default on with VC_SWD, DRW=0 = off, VC_ASYNC must be off; ABX 0x%X = off)%s%c",
+                s_drw_on ? "ON" : !(e && *e == '0') ? (sw ? "OFF (VC_ASYNC is on / alloc failed)" : "OFF (needs VC_SWD)") : "off",
                 (unsigned)s_drw_bit, s_drw_chk ? " -- DRW_CHECK=1 verifies every replay (slow)" : "", 10);
     }
     if (s_drw_phase >= 0) { extern volatile int g_ab_phase; if ((g_ab_phase & 1) != s_drw_phase) return 0; }   /* v243C */
