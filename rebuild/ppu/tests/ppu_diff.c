@@ -5,7 +5,13 @@
  *   - guest memory is a 4 GB mapping; loads take the inline fast path, every store is forced
  *     through the slow-path functions, which record it (address, size, value) and apply it;
  *   - calls (direct, indirect, syscalls) and jumps to other functions go to hooks that record
- *     the whole register context and then overwrite registers with new values;
+ *     the register context and then overwrite registers with new values;
+ *   - where the translator has a summary of the called function (which registers it may read or
+ *     write, which it may change), the new code keeps the other registers to itself over the call.
+ *     The hook then records only the registers the callee may look at and overwrites only the
+ *     ones it may change, on both sides. The summary of the tested function itself is checked
+ *     against the old code: registers it is said not to change must come back as they went in,
+ *     and other values in registers it is said not to touch must not change anything it does.
  * After a run the stores are undone, so the second run starts from identical memory. The two
  * runs must produce the same sequence of events and the same final context.
  *
@@ -25,6 +31,28 @@
 typedef struct { uint32_t addr; ppu2_fn oldf; ppu2_fn newf; } p2t_test;
 extern const p2t_test p2t_tests[];
 extern const unsigned p2t_test_count;
+/* register sets: bits 0-31 r0-r31, 32-63 f0-f31 in [0]; v0-v31, then cr0-cr7, xer, lr, ctr in [1] */
+typedef struct { uint32_t addr; uint64_t acc[2], chg[2]; } p2t_summary;
+extern const p2t_summary p2t_summaries[];           /* sorted by address */
+extern const unsigned p2t_summary_count;
+#define M_CR(i) (1ull << (32 + (i)))
+#define M_XER (1ull << 40)
+#define M_LR  (1ull << 41)
+#define M_CTR (1ull << 42)
+static const p2t_summary sum_all = {0, {~0ull, ~0ull}, {~0ull, ~0ull}};
+static const p2t_summary* summary(uint32_t addr) {
+    unsigned lo = 0, hi = p2t_summary_count;
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        if (p2t_summaries[mid].addr < addr) lo = mid + 1; else hi = mid;
+    }
+    return lo < p2t_summary_count && p2t_summaries[lo].addr == addr ? &p2t_summaries[lo] : &sum_all;
+}
+static uint32_t cr_mask(const uint64_t* m) {
+    uint32_t f = 0;
+    for (int i = 0; i < 8; i++) if (m[1] & M_CR(i)) f |= 0xFu << (28 - 4 * i);
+    return f;
+}
 
 /* ---- what the generated code links against ---- */
 uint8_t* vm_base;
@@ -196,32 +224,55 @@ static void rnd_ctx(ppu2_context* c) {
 }
 
 /* ---- hooks ---- */
-static uint64_t ctx_hash(const ppu2_context* c) {
+static uint64_t ctx_hash_of(const ppu2_context* c, const uint64_t* m) {
     uint64_t h = 0xCBF29CE484222325ull;
-    const uint64_t* p = (const uint64_t*)c;
-    for (unsigned i = 0; i < (PPU2_OFF_CR / 8); i++) h = (h ^ p[i]) * 0x100000001B3ull;
-    h = (h ^ c->cr) * 0x100000001B3ull; h = (h ^ c->lr) * 0x100000001B3ull;
-    h = (h ^ c->ctr) * 0x100000001B3ull; h = (h ^ c->xer) * 0x100000001B3ull;
+    for (int i = 0; i < 32; i++) if ((m[0] >> i) & 1) h = (h ^ c->gpr[i]) * 0x100000001B3ull;
+    for (int i = 0; i < 32; i++) if ((m[0] >> (32 + i)) & 1) { uint64_t x; memcpy(&x, &c->fpr[i], 8); h = (h ^ x) * 0x100000001B3ull; }
+    for (int i = 0; i < 32; i++) if ((m[1] >> i) & 1) { h = (h ^ c->vr[i].d[0]) * 0x100000001B3ull; h = (h ^ c->vr[i].d[1]) * 0x100000001B3ull; }
+    h = (h ^ (c->cr & cr_mask(m))) * 0x100000001B3ull;
+    if (m[1] & M_LR) h = (h ^ c->lr) * 0x100000001B3ull;
+    if (m[1] & M_CTR) h = (h ^ c->ctr) * 0x100000001B3ull;
+    if (m[1] & M_XER) h = (h ^ c->xer) * 0x100000001B3ull;
     return h;
 }
+static uint64_t ctx_hash(const ppu2_context* c) { return ctx_hash_of(c, sum_all.acc); }
 static ppu2_context* dbg_ctx[2];
 static int dbg_side, dbg_at = -1;
-static void scramble(ppu2_context* c) {
-    if (dbg_at == (int)ev_count) memcpy(dbg_ctx[dbg_side], c, sizeof *c);
-    uint64_t pick = rnd();
+/* the context as it is recorded at event dbg_at: only the registers that count there */
+static void dbg_keep(const ppu2_context* c, const uint64_t* m) {
+    ppu2_context* d = dbg_ctx[dbg_side];
+    memset(d, 0, sizeof *d);
+    for (int i = 0; i < 32; i++) if ((m[0] >> i) & 1) d->gpr[i] = c->gpr[i];
+    for (int i = 0; i < 32; i++) if ((m[0] >> (32 + i)) & 1) d->fpr[i] = c->fpr[i];
+    for (int i = 0; i < 32; i++) if ((m[1] >> i) & 1) d->vr[i] = c->vr[i];
+    d->cr = c->cr & cr_mask(m);
+    if (m[1] & M_LR) d->lr = c->lr;
+    if (m[1] & M_CTR) d->ctr = c->ctr;
+    if (m[1] & M_XER) d->xer = c->xer;
+}
+/* overwrite registers out of the set m (what a callee may change) */
+static void scramble(ppu2_context* c, const uint64_t* m) {
+    uint64_t pick = rnd() & m[0];
     for (int i = 0; i < 32; i++) {
         if (i == 1 && (rnd() % 10)) continue;
         if ((pick >> i) & 1) c->gpr[i] = rnd_word();
     }
     pick = rnd();
-    for (int i = 0; i < 32; i++) if ((pick >> i) & 1) c->fpr[i] = rnd_double();
-    for (int i = 0; i < 32; i++) if ((pick >> (32 + i)) & 1) rnd_vr(&c->vr[i]);
-    if (rnd() & 1) c->cr = (uint32_t)rnd();
-    if (rnd() & 1) c->xer = (uint32_t)rnd() & 0xE000007Fu;
-    if (rnd() & 1) c->lr = rnd_word();
-    if (rnd() & 1) c->ctr = rnd_word();
+    uint64_t pf = pick & (m[0] >> 32), pv = (pick >> 32) & m[1];
+    for (int i = 0; i < 32; i++) if ((pf >> i) & 1) c->fpr[i] = rnd_double();
+    for (int i = 0; i < 32; i++) if ((pv >> i) & 1) rnd_vr(&c->vr[i]);
+    uint32_t fm = cr_mask(m);
+    if (rnd() & 1) c->cr = (c->cr & ~fm) | ((uint32_t)rnd() & fm);
+    if ((rnd() & 1) && (m[1] & M_XER)) c->xer = (uint32_t)rnd() & 0xE000007Fu;
+    if ((rnd() & 1) && (m[1] & M_LR)) c->lr = rnd_word();
+    if ((rnd() & 1) && (m[1] & M_CTR)) c->ctr = rnd_word();
 }
-void p2t_call(ppu2_context* c, uint32_t target) { ev('L', target, ctx_hash(c)); scramble(c); }
+static void hook(int tag, uint64_t what, ppu2_context* c, const p2t_summary* s) {
+    ev(tag, what, ctx_hash_of(c, s->acc));
+    if (dbg_at == (int)ev_count) dbg_keep(c, s->acc);
+    scramble(c, s->chg);
+}
+void p2t_call(ppu2_context* c, uint32_t target) { hook('L', target, c, summary(target)); }
 void p2t_tail(ppu2_context* c, uint32_t target) { ev('T', target, ctx_hash(c)); if (dbg_at == (int)ev_count) memcpy(dbg_ctx[dbg_side], c, sizeof *c); }
 static uint32_t step_addr, step_prev, dbg_step;
 void p2t_step(ppu2_context* c, uint32_t addr) {
@@ -229,9 +280,9 @@ void p2t_step(ppu2_context* c, uint32_t addr) {
     if (dbg_at == (int)ev_count) { memcpy(dbg_ctx[dbg_side], c, sizeof *c); dbg_step = step_addr; }
     step_addr = addr;
 }
-void ps3_indirect_call(ppu2_context* c) { ev('I', c->ctr, ctx_hash(c)); scramble(c); }
-void lv2_syscall(ppu2_context* c) { ev('S', c->gpr[11], ctx_hash(c)); scramble(c); }
-void ps3_hle_call(unsigned nid, ppu2_context* c) { ev('H', nid, ctx_hash(c)); scramble(c); }
+void ps3_indirect_call(ppu2_context* c) { hook('I', c->ctr, c, &sum_all); }
+void lv2_syscall(ppu2_context* c) { hook('S', c->gpr[11], c, &sum_all); }
+void ps3_hle_call(unsigned nid, ppu2_context* c) { hook('H', nid, c, &sum_all); }
 
 static void on_alarm(int sig) { (void)sig; if (running) siglongjmp(bail, 1); }
 
@@ -265,6 +316,29 @@ static const char* first_diff(const ppu2_context* a, const ppu2_context* b, char
     if (a->xer != b->xer) { sprintf(buf, "xer old %08x new %08x", a->xer, b->xer); return buf; }
     if (a->reserve_addr != b->reserve_addr || a->reserve_value != b->reserve_value) { sprintf(buf, "reservation"); return buf; }
     return 0;
+}
+
+/* Give the registers outside the set m other values. */
+static void perturb(ppu2_context* c, const uint64_t* m) {
+    for (int i = 0; i < 32; i++) if (!((m[0] >> i) & 1)) c->gpr[i] = rnd_word();
+    for (int i = 0; i < 32; i++) if (!((m[0] >> (32 + i)) & 1)) c->fpr[i] = rnd_double();
+    for (int i = 0; i < 32; i++) if (!((m[1] >> i) & 1)) rnd_vr(&c->vr[i]);
+    uint32_t fm = cr_mask(m);
+    c->cr = (c->cr & fm) | ((uint32_t)rnd() & ~fm);
+    if (!(m[1] & M_XER)) c->xer = (uint32_t)rnd() & 0xE000007Fu;
+    if (!(m[1] & M_LR)) c->lr = rnd_word();
+    if (!(m[1] & M_CTR)) c->ctr = rnd_word();
+}
+/* a with the registers outside m taken from b */
+static void merge(ppu2_context* a, const ppu2_context* b, const uint64_t* m) {
+    for (int i = 0; i < 32; i++) if (!((m[0] >> i) & 1)) a->gpr[i] = b->gpr[i];
+    for (int i = 0; i < 32; i++) if (!((m[0] >> (32 + i)) & 1)) a->fpr[i] = b->fpr[i];
+    for (int i = 0; i < 32; i++) if (!((m[1] >> i) & 1)) a->vr[i] = b->vr[i];
+    uint32_t fm = cr_mask(m);
+    a->cr = (a->cr & fm) | (b->cr & ~fm);
+    if (!(m[1] & M_XER)) a->xer = b->xer;
+    if (!(m[1] & M_LR)) a->lr = b->lr;
+    if (!(m[1] & M_CTR)) a->ctr = b->ctr;
 }
 
 int main(int argc, char** argv) {
@@ -332,6 +406,25 @@ int main(int argc, char** argv) {
                     dbg_at = -1;
                 }
             } else d = first_diff(&a, &b, buf);
+            const p2t_summary* S = summary(T->addr);
+            if (!d && S != &sum_all) {
+                /* the summary against the old code. Registers it does not change: */
+                static ppu2_context e, init2, a2;
+                char b2[200];
+                memcpy(&e, &a, sizeof e); merge(&e, &init, S->chg);       /* the result, with the kept ones as they went in */
+                const char* dd = first_diff(&e, &a, b2);
+                if (dd) { sprintf(buf, "summary: changed a register it is said to keep: %s", dd); d = buf; }
+                /* registers it does not touch: other values there change nothing, old or new */
+                for (int side = 0; side < 2 && !d; side++) {
+                    memcpy(&init2, &init, sizeof init2);
+                    rng_s = s ^ 0xABCDEF12345ull; perturb(&init2, S->acc);
+                    int r2 = run(side ? T->newf : T->oldf, &a2, &init2, s);
+                    if (r2) break;
+                    memcpy(&e, &a, sizeof e); merge(&e, &init2, S->acc);
+                    if (ev_count != ca || ev_hash != ha) { sprintf(buf, "summary: %s code depends on a register it is said not to touch (events)", side ? "new" : "old"); d = buf; }
+                    else if ((dd = first_diff(&e, &a2, b2))) { sprintf(buf, "summary: %s code depends on or writes a register it is said not to touch: %s", side ? "new" : "old", dd); d = buf; }
+                }
+            }
             if (d) { printf("MISMATCH %08X iter %u seed %llu: %s\n", T->addr, it, (unsigned long long)seed, d); fbad = 1; }
         }
         total++; bad += fbad; timeouts += (to != 0); tested += (done != 0);

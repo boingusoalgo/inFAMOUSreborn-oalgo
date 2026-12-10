@@ -279,9 +279,28 @@ def reg_order(reg):
     return (kind, int(reg[1:]) if kind < 4 else 0, reg)
 
 
+# ---- register sets as bit masks (the summaries of what a function touches) ----
+REG_LIST = ([f'g{i}' for i in range(32)] + [f'f{i}' for i in range(32)] + [f'v{i}' for i in range(32)]
+            + [f'c{i}' for i in range(8)] + ['xer', 'lr', 'ctr'])
+REG_BIT = {r: 1 << i for i, r in enumerate(REG_LIST)}
+ALL_REGS = (1 << len(REG_LIST)) - 1
+TOP = -1                          # a callee nothing is known about
+
+
+def mask_of(regs):
+    m = 0
+    for r in regs:
+        m |= REG_BIT.get(r, 0)
+    return m
+
+
+def regs_of(mask):
+    return {r for r in REG_LIST if mask & REG_BIT[r]}
+
+
 class Node:
     """A step of a block: micro-operations ('op'), or a call ('sync': the context must be right)."""
-    __slots__ = ('kind', 'ops', 'use', 'defs', 'info', 'dirty', 'live')
+    __slots__ = ('kind', 'ops', 'use', 'defs', 'info', 'dirty', 'live', 'acc', 'chg')
 
     def __init__(self, kind, info=None):
         self.kind = kind
@@ -291,6 +310,8 @@ class Node:
         self.defs = set()
         self.dirty = set()        # sync: registers to store before the call
         self.live = set()         # sync: registers to load after it
+        self.acc = None           # sync: registers the callee may read or write (None: any)
+        self.chg = None           # sync: registers the callee may change (None: any)
 
 
 def node_from_ops(ops):
@@ -394,6 +415,16 @@ class Func:
 
     def analyse(self):
         order = sorted(self.blocks)
+        summ = self.tr.summaries
+        if summ:
+            for bs in order:
+                for n in self.nodes[bs]:
+                    if n.kind == 'sync' and n.info[0] == 'call' and n.info[1] in summ:
+                        acc, chg = summ[n.info[1]]
+                        if acc != ALL_REGS:
+                            n.acc = regs_of(acc)
+                        if chg != ALL_REGS:
+                            n.chg = regs_of(chg)
         # forward: registers that may differ from the context
         din = {b: set() for b in order}
         dterm = {}
@@ -404,8 +435,12 @@ class Func:
                 d = set(din[bs])
                 for n in self.nodes[bs]:
                     if n.kind == 'sync':
-                        n.dirty = set(d)
-                        d = set()
+                        if n.acc is None:
+                            n.dirty = set(d)
+                            d = set()
+                        else:                      # the callee never looks at the rest: it stays local
+                            n.dirty = d & n.acc
+                            d = d - n.acc
                     else:
                         d |= {r for r in n.defs if synced(r)}
                 t = self.term[bs]
@@ -438,14 +473,124 @@ class Func:
                     live.add('ctr')
                 for n in reversed(self.nodes[bs]):
                     if n.kind == 'sync':
-                        n.live = {r for r in live if synced(r)}
-                        live = {r for r in live if not synced(r)} | n.dirty
+                        if n.chg is None:
+                            n.live = {r for r in live if synced(r)}
+                        else:                      # what the callee leaves alone is still good locally
+                            n.live = live & n.chg
+                        live = (live - n.live) | n.dirty
                     else:
                         live = (live - {r for r in n.defs if r not in n.use}) | n.use
                 if live != lin[bs]:
                     lin[bs] = live
                     changed = True
         self.lin = lin
+
+    def facts(self):
+        """What the summary of this function is built from (see solve_summaries):
+        (mentioned, changed, kept, callees, deps) with register sets as masks.
+
+        mentioned  every context register an instruction of the function reads or writes
+        changed    registers it writes and does not put back
+        kept       registers it puts back before every way out: the old port's callee-save
+                   snapshot is taken at entry, and a restore from it reaches every exit
+        callees    functions called or left to (TOP: an indirect call, a syscall)
+        deps       {register bit: callees} for kept registers: the calls that are not followed by
+                   a restore on some path out. Only those can make the register change.
+        """
+        start, lay = self.start, self.tr.lay
+        cands = {g(int(k)) for k, off in self.snap.items() if off is None}
+        mention, defs, callees = set(), set(), set()
+        for k, off in self.snap.items():
+            mention.add(g(int(k)) if off is None else g(1))
+
+        def restored(op):
+            """The register a micro-operation restores from its entry snapshot, or None."""
+            if op[0] == 'call' and op[1] == 'p2_mflr' and op[2][1][0][0] == 's':
+                r = op[2][0][0]
+                if r in cands and op[2][1][0] == 's' + r[1:]:
+                    return r
+            return None
+
+        def sync_targets(n):
+            kind, tgt, _ = n.info
+            if kind == 'step':
+                return ()
+            return (tgt,) if kind == 'call' else (TOP,)
+
+        exit_to = {}
+        for bs in self.blocks:
+            t = self.term[bs]
+            kind = t[0]
+            u, d = cond_regs(t[1])
+            mention |= u | d
+            defs |= d
+            if kind == 'switch':
+                mention.add('ctr')
+            if kind in ('fall', 'goto'):
+                pass
+            elif kind in ('ret', 'end'):
+                exit_to[bs] = ()
+            elif kind == 'tail':
+                exit_to[bs] = (t[2],)
+            elif kind == 'offend':
+                ft = lay.fallthrough.get(start, 0)
+                exit_to[bs] = (ft,) if ft else ()
+            elif kind == 'switch':
+                fend = lay.funcs[start]
+                exit_to[bs] = tuple(x for x in t[2] if not start <= x < fend) + (TOP,)
+            else:
+                exit_to[bs] = (TOP,)
+            callees.update(exit_to.get(bs, ()))
+            for n in self.nodes[bs]:
+                if n.kind == 'sync':
+                    callees.update(sync_targets(n))
+                    continue
+                for op in n.ops:
+                    if op[0] != 'call':
+                        continue
+                    for a in op[2]:
+                        if isinstance(a, tuple) and len(a) == 2 and synced(a[0]):
+                            mention.add(a[0])
+                            if a[1] in (W, M) and restored(op) is None:
+                                defs.add(a[0])
+        # backward: registers for which a way out is reachable without passing their restore
+        never = set()
+        deps = {r: set() for r in cands}
+        order = sorted(self.blocks, reverse=True)
+        nin = {b: set() for b in order}
+        changed = True
+        while changed:
+            changed = False
+            for bs in order:
+                nr = set()
+                for s in self.succs(bs):
+                    nr |= nin[s]
+                if bs in exit_to:
+                    nr = set(cands)
+                    for r in cands:
+                        deps[r].update(exit_to[bs])
+                for n in reversed(self.nodes[bs]):
+                    if n.kind == 'sync':
+                        tg = sync_targets(n)
+                        for r in nr:
+                            deps[r].update(tg)
+                        continue
+                    for op in reversed(n.ops):
+                        if op[0] != 'call':
+                            continue
+                        r = restored(op)
+                        if r is not None:
+                            nr.discard(r)
+                            continue
+                        for a in op[2]:
+                            if isinstance(a, tuple) and len(a) == 2 and a[1] in (W, M) and a[0] in nr:
+                                never.add(a[0])
+                if nr != nin[bs]:
+                    nin[bs] = nr
+                    changed = True
+        kept = cands - never
+        return (mask_of(mention), mask_of(defs - kept), mask_of(kept), tuple(sorted(callees)),
+                {REG_BIT[r]: tuple(sorted(deps[r])) for r in kept if deps[r]})
 
     def exits(self, bs):
         """Does this block's terminator leave the function (on some path)?"""
@@ -794,6 +939,7 @@ class Translator:
         self.hooks = hooks          # tests: calls and jumps to other functions go to p2t_call / p2t_tail
         self.trace = trace          # tests: p2t_step(ctx, address) with the context right before every instruction
         self.translated = set()
+        self.summaries = {}         # function -> (registers it may read or write, registers it may change)
         self.old_refs = set()
         self.new_refs = set()
         self.decls = {}
@@ -867,6 +1013,82 @@ class Translator:
 
 
 # ------------------------------------------------------------------------------------------
+# summaries: what a call can read and change
+# ------------------------------------------------------------------------------------------
+def solve_summaries(facts):
+    """{function: (accessed, changed)} from the per-function facts (Func.facts).
+
+    accessed: the context registers the function or anything it calls may read or write. A caller
+    writes back only these before the call; the rest stay in its locals, and the callee neither
+    sees nor disturbs their (stale) context slots.
+    changed (a subset): the registers that may hold another value afterwards. A caller reloads only
+    these. A register the function restores from its entry snapshot before every way out is not
+    changed, whatever the function and its callees do with it in between.
+
+    A callee that is not in `facts` (old code, an import, an indirect call) counts as touching
+    everything. Recursion is solved as the least fixed point; both sets only grow.
+    """
+    acc = {f: v[0] for f, v in facts.items()}
+    chg = {f: v[1] for f, v in facts.items()}
+    callers = {}
+    for f, v in facts.items():
+        for u in v[3]:
+            callers.setdefault(u, []).append(f)
+    work = list(facts)
+    queued = set(work)
+    while work:
+        f = work.pop()
+        queued.discard(f)
+        _, local, kept, callees, deps = facts[f]
+        a, c = acc[f], local
+        for u in callees:
+            a |= acc.get(u, ALL_REGS)
+            c |= chg.get(u, ALL_REGS) & ~kept
+        for bit, us in deps.items():
+            for u in us:
+                if chg.get(u, ALL_REGS) & bit:
+                    c |= bit
+                    break
+        c &= a
+        if a != acc[f] or c != chg[f]:
+            acc[f], chg[f] = a, c
+            for p in callers.get(f, ()):
+                if p not in queued:
+                    queued.add(p)
+                    work.append(p)
+    return {f: (acc[f], chg[f]) for f in facts}
+
+
+def _facts(start):
+    tr = _G['tr']
+    fn = tr.lift(start)
+    return start, (fn.facts() if fn is not None else None)
+
+
+def compute_summaries(pool, translated):
+    """Summaries of the translated functions (everything else is unknown to callers)."""
+    facts = {s: v for s, v in pool.map(_facts, sorted(translated), chunksize=64) if v is not None}
+    return solve_summaries(facts)
+
+
+def program_summaries(elf, layout, jobs=None):
+    """Summaries of every function the translator takes (what build.py uses for a full build)."""
+    with Pool(jobs or os.cpu_count() or 1, _init, (elf, layout, 'p2f_')) as pool:
+        lay = load_layout(layout)
+        res = pool.map(_check, lay.order, chunksize=64)
+        return compute_summaries(pool, {s for s, ok, _ in res if ok})
+
+
+def summary_stats(summ):
+    n = len(summ) or 1
+    full = sum(1 for a, c in summ.values() if c == ALL_REGS)
+    acc = sum(bin(a).count('1') for a, c in summ.values()) / n
+    chg = sum(bin(c).count('1') for a, c in summ.values()) / n
+    return (f'{len(summ)} summaries: on average a call reads or writes {acc:.0f} and changes {chg:.0f} of '
+            f'{len(REG_LIST)} registers; {full} functions may change all of them')
+
+
+# ------------------------------------------------------------------------------------------
 # driver
 # ------------------------------------------------------------------------------------------
 _G = {}
@@ -901,9 +1123,10 @@ def _check(start):
 
 
 def _chunk(job):
-    idx, starts, translated, out, name = job
+    idx, starts, translated, out, name, summaries = job
     tr = _G['tr']
     tr.translated = translated
+    tr.summaries = summaries
     path = os.path.join(out, f'{name}_{idx:03d}.ll')
     with open(path, 'w', newline='\n') as fh:
         fh.write(tr.module(starts, f'{name}_{idx:03d}'))
@@ -928,6 +1151,9 @@ def main():
                          '(wire-in; the old definitions must be removed with ppu_strip.py)')
     ap.add_argument('--lean-list', help='functions that go into their own files <name>_lean_NNN.ll '
                                         '(to be compiled with the lean memory accessors)')
+    ap.add_argument('--no-summaries', action='store_true',
+                    help='write back and reload every register around every call (as before the '
+                         'per-callee summaries; for comparing)')
     ap.add_argument('--exact-chunks', action='store_true',
                     help='always write exactly --chunks files and one lean file, empty if need be '
                          '(a build system can then know the file names in advance)')
@@ -944,15 +1170,18 @@ def main():
         translated = {s for s, ok, _ in res if ok}
         why = {s: w for s, ok, w in res if not ok}
         tl = sorted(translated)
+        summaries = {} if a.no_summaries else compute_summaries(pool, translated)
+        if summaries:
+            print(f'{a.name}: {summary_stats(summaries)}')
         plain = [s for s in tl if s not in lean]
         per = max(1, (len(plain) + a.chunks - 1) // a.chunks)
         parts = [plain[k:k + per] for k in range(0, len(plain), per)]
         if a.exact_chunks:
             parts += [[] for _ in range(a.chunks - len(parts))]
-        jobs = [(i, part, translated, a.out, a.name) for i, part in enumerate(parts)]
+        jobs = [(i, part, translated, a.out, a.name, summaries) for i, part in enumerate(parts)]
         hot = [s for s in tl if s in lean]
         if hot or (a.exact_chunks and a.lean_list):
-            jobs.append((0, hot, translated, a.out, a.name + '_lean'))
+            jobs.append((0, hot, translated, a.out, a.name + '_lean', summaries))
         files = pool.map(_chunk, jobs)
     # the function table: every function of the layout, new where translated
     tab = [f'; {a.name}: function table', '',

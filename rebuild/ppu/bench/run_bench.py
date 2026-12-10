@@ -30,6 +30,7 @@ import build
 import run_tests
 from ppu_cfg import Image
 from ppu_ops import decode
+import ppu_xlate
 from ppu_xlate import Translator, load_layout
 
 
@@ -84,6 +85,9 @@ def main():
     ap.add_argument('--states', type=int, default=4)
     ap.add_argument('--cc', default='clang')
     ap.add_argument('--any-compiler', action='store_true', help='allow a clang other than the pinned one')
+    ap.add_argument('--no-summaries', action='store_true',
+                    help='new side without the per-callee register summaries (every register is written '
+                         'back and reloaded around every call)')
     ap.add_argument('--out', help='write the per-function table here')
     a = ap.parse_args()
     build.check_compiler(a.cc, a.any_compiler)
@@ -93,6 +97,9 @@ def main():
     src_dir = old_passes(a.installed, a.work, a.list) if a.old == 'installed' else a.installed
     idx, preamble = run_tests.index_installed(src_dir)
     tr = Translator(img, lay, hooks=True)
+    if not a.no_summaries:
+        tr.summaries = ppu_xlate.program_summaries(a.elf, a.layout)
+        print(ppu_xlate.summary_stats(tr.summaries), flush=True)
     addrs = [s for s in want if s in idx and s in lay.funcs and tr.lift(s) is not None]
     src, ok = run_tests.old_source(addrs, idx, preamble, tr.prefix)
     with open(os.path.join(a.work, 'old.cpp'), 'w', encoding='latin-1') as fh:

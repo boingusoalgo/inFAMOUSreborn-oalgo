@@ -103,6 +103,7 @@ def main():
     ap.add_argument('--as-old', action='store_true', help='see ppu_xlate.py')
     ap.add_argument('--lean-list', help='only these functions get the lean accessors (their own object file)')
     ap.add_argument('--exact-chunks', action='store_true')
+    ap.add_argument('--no-summaries', action='store_true', help='see ppu_xlate.py')
     ap.add_argument('--obj-suffix', default='.o')
     a = ap.parse_args()
     cc = gnu_driver(a.cc)
@@ -125,6 +126,8 @@ def main():
         cmd += ['--as-old']
     if a.exact_chunks:
         cmd += ['--exact-chunks']
+    if a.no_summaries:
+        cmd += ['--no-summaries']
     cmd += ['--abi', a.abi]
     run(cmd)
     lls = sorted(glob.glob(os.path.join(a.out, f'{a.name}_*.ll')))
