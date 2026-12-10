@@ -224,9 +224,11 @@ configure = ["{cmake}", "-S", "{port}", "-B", "{port}/build-install", "-G", "Nin
              "-DCMAKE_BUILD_TYPE=Release",
              "-DPORT_PPU_REGCACHE=ON",
              "-DPORT_PPU_MEMLEAN=ALL",
-             # PGO profile written by LLVM 19 (Visual Studio 2022's clang-cl). CMakeLists.txt probes the
-             # compiler with it at configure time and builds without PGO if it cannot read the profile.
-             "-DPORT_PGO=USE", "-DPORT_PGO_PROFILE={installer}/pgo/infamous.profdata",
+             # PGO profiles, newest LLVM first: infamous-llvm23.profdata (LLVM 23, recorded 2026-12-10 from
+             # main, path-independent static names) and infamous.profdata (LLVM 19, Visual Studio 2022's
+             # clang-cl). CMakeLists.txt probes the compiler with each at configure time, uses the first it
+             # can read, and builds without PGO if it can read none.
+             "-DPORT_PGO=USE", "-DPORT_PGO_PROFILE={installer}/pgo/infamous-llvm23.profdata;{installer}/pgo/infamous.profdata",
              "-DPORT_REQUIRE_SDL3=ON",
              "-DPORT_SCRUB_PRIVATE=ON",
              "-DPS3RECOMP_DIR={toolkit}",
@@ -308,6 +310,7 @@ exclude = [
 ]
 keep = [
   "installer/pgo/infamous.profdata",
+  "installer/pgo/infamous-llvm23.profdata",
   # Published for self-update: mapped to installer/infamous-installer.exe and inFamous.exe.
   "installer/bin/infamous-installer.exe", "installer/bin/infamous-launch.exe",
   # only the build files the tree needs ("**/CMakeLists.txt" also pulled in excluded folders that have one)

@@ -64,6 +64,11 @@ if(PORT_PGO STREQUAL "GEN")
     # value profiling (-disable-vp: no runtime call per indirect call / variable-size memcpy). v189's front-end
     # -fprofile-instr-generate made the w2 SPU jobs ~10x slower (3.1 ms per busy run vs 0.33) -> 4.5 fps.
     add_compile_options(-fprofile-generate "SHELL:-mllvm -disable-vp=true")
+    # v250: key static functions as "<file basename>;<fn>" instead of the absolute source path, so a profile
+    # recorded in one checkout applies in any other (the installer builds wherever the player installed).
+    # Before v250 every static function (37 % of the shipped profile's counts) missed the profile off the
+    # recording PC.
+    add_compile_options("SHELL:-mllvm -static-func-full-module-prefix=false")
     add_compile_definitions(PORT_PGO_GEN=1)
     get_filename_component(_pgo_llvm_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
     file(GLOB _pgo_rt "${_pgo_llvm_bin}/../lib/clang/*/lib/windows/clang_rt.profile-x86_64.lib")
@@ -75,36 +80,48 @@ if(PORT_PGO STREQUAL "GEN")
     add_link_options("${_pgo_rt}" "/LIBPATH:${_pgo_rt_dir}")
     message(STATUS "PGO:             GEN (instrumented), runtime ${_pgo_rt}")
 elseif(PORT_PGO STREQUAL "USE")
-    file(TO_CMAKE_PATH "${PORT_PGO_PROFILE}" PORT_PGO_PROFILE)
-    if(NOT EXISTS "${PORT_PGO_PROFILE}")
-        message(FATAL_ERROR "PORT_PGO=USE needs PORT_PGO_PROFILE=<file.profdata> (got '${PORT_PGO_PROFILE}')")
-    endif()
-    # Indexed instrumentation profiles are not forward-compatible across LLVM releases. Visual
-    # Studio can therefore provide a clang-cl older than the one that wrote a packaged profile.
-    # Probe the actual compiler during configure so that this optional optimisation can never make
-    # an otherwise supported installation fail hundreds of objects into the first build.
-    set(_pgo_probe_src "${CMAKE_BINARY_DIR}/CMakeFiles/port_pgo_probe.c")
-    set(_pgo_probe_obj "${CMAKE_BINARY_DIR}/CMakeFiles/port_pgo_probe.obj")
-    file(WRITE "${_pgo_probe_src}" "int port_pgo_probe(void) { return 0; }\n")
-    if(MSVC)
-        set(_pgo_probe_args /nologo /c "${_pgo_probe_src}" "/Fo${_pgo_probe_obj}")
-    else()
-        set(_pgo_probe_args -c "${_pgo_probe_src}" -o "${_pgo_probe_obj}")
-    endif()
-    execute_process(
-        COMMAND "${CMAKE_C_COMPILER}" ${_pgo_probe_args} "-fprofile-use=${PORT_PGO_PROFILE}"
-                -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date
-                -Wno-profile-instr-missing -Wno-backend-plugin
-        RESULT_VARIABLE _pgo_probe_result
-        OUTPUT_VARIABLE _pgo_probe_stdout
-        ERROR_VARIABLE _pgo_probe_stderr)
-    file(REMOVE "${_pgo_probe_src}" "${_pgo_probe_obj}")
-    if(_pgo_probe_result EQUAL 0)
-        add_compile_options("-fprofile-use=${PORT_PGO_PROFILE}" -Wno-profile-instr-unprofiled
+    # v250: PORT_PGO_PROFILE may be a list (newest LLVM first). Indexed instrumentation profiles are not
+    # forward-compatible across LLVM releases (LLVM 23 writes index version 14, LLVM 19 reads up to 12), and
+    # Visual Studio can provide a clang-cl older than the one that wrote a packaged profile. Probe the actual
+    # compiler with each profile during configure and use the first it can read, so this optional
+    # optimisation can never make an otherwise supported installation fail hundreds of objects into the build.
+    set(_pgo_used "")
+    set(_pgo_errors "")
+    foreach(_pgo_prof IN LISTS PORT_PGO_PROFILE)
+        file(TO_CMAKE_PATH "${_pgo_prof}" _pgo_prof)
+        if(NOT EXISTS "${_pgo_prof}")
+            string(APPEND _pgo_errors "missing: ${_pgo_prof}\n")
+            continue()
+        endif()
+        set(_pgo_probe_src "${CMAKE_BINARY_DIR}/CMakeFiles/port_pgo_probe.c")
+        set(_pgo_probe_obj "${CMAKE_BINARY_DIR}/CMakeFiles/port_pgo_probe.obj")
+        file(WRITE "${_pgo_probe_src}" "int port_pgo_probe(void) { return 0; }\n")
+        if(MSVC)
+            set(_pgo_probe_args /nologo /c "${_pgo_probe_src}" "/Fo${_pgo_probe_obj}")
+        else()
+            set(_pgo_probe_args -c "${_pgo_probe_src}" -o "${_pgo_probe_obj}")
+        endif()
+        execute_process(
+            COMMAND "${CMAKE_C_COMPILER}" ${_pgo_probe_args} "-fprofile-use=${_pgo_prof}"
+                    -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date
+                    -Wno-profile-instr-missing -Wno-backend-plugin
+            RESULT_VARIABLE _pgo_probe_result
+            OUTPUT_VARIABLE _pgo_probe_stdout
+            ERROR_VARIABLE _pgo_probe_stderr)
+        file(REMOVE "${_pgo_probe_src}" "${_pgo_probe_obj}")
+        if(_pgo_probe_result EQUAL 0)
+            set(_pgo_used "${_pgo_prof}")
+            break()
+        endif()
+        string(APPEND _pgo_errors "${_pgo_prof}: ${_pgo_probe_stderr}\n")
+    endforeach()
+    if(_pgo_used)
+        add_compile_options("-fprofile-use=${_pgo_used}" -Wno-profile-instr-unprofiled
                             -Wno-profile-instr-out-of-date -Wno-profile-instr-missing -Wno-backend-plugin)
-        message(STATUS "PGO:             USE ${PORT_PGO_PROFILE}")
+        add_compile_options("SHELL:-mllvm -static-func-full-module-prefix=false")   # v250: same keys as the GEN build
+        message(STATUS "PGO:             USE ${_pgo_used}")
     else()
-        message(WARNING "PGO profile is incompatible with ${CMAKE_C_COMPILER}; building without PGO.\n${_pgo_probe_stderr}")
+        message(WARNING "No PGO profile is readable by ${CMAKE_C_COMPILER}; building without PGO.\n${_pgo_errors}")
     endif()
 endif()
 
