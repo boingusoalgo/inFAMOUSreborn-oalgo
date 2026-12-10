@@ -16,8 +16,10 @@ XER, LR and CTR. The guest context in memory is only touched where it has to be 
     registers still needed are loaded again (the callee works on the context);
   - before returning or leaving to another function, the written registers are stored.
 
-Which registers those are comes from two dataflow passes per function (may-be-dirty forward,
-liveness backward).
+Which registers those are comes from dataflow passes per function (may-be-dirty forward,
+liveness backward) and, at a call to a translated function, from that function's summary: the
+registers it may read or write and the ones it may change (solve_summaries; README, "Register
+summaries at calls").
 
 Each instruction is a call to its p2_<mnemonic> function in rt/ppu2_sem.h, which is linked in as
 bitcode and inlined. A function that contains an instruction this translator does not know, and

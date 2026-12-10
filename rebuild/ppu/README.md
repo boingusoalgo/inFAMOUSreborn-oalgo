@@ -214,7 +214,8 @@ callee accesses and scrambles the ones it changes. The summary of the tested fun
 checked against the old code on every state: a register outside its changed set must come out
 as it went in, and a second run of the old and of the new function, with other values in every
 register outside its accessed set, must do exactly the same. Summaries made wrong on purpose
-(a register dropped from either set) fail in a quarter to more than half of the functions. On a
+(a register dropped from either set) fail in a quarter to more than half of the functions, and
+leaving out the write-backs on joining edges fails in a quarter. On a
 difference the runner re-runs with a per-instruction trace and names the first instruction where
 the registers part.
 
@@ -223,6 +224,14 @@ Result on the EU disc (BCES00220), clang 18.1.3:
 ```
 functions 27092 of 27092   compared 26832   cut short only 260
 mismatching 6   unexplained 0
+```
+
+With the register summaries (the intercepted calls draw other random values, so the run is not
+the same one):
+
+```
+functions 27092 of 27092   compared 26791   cut short only 301
+mismatching 0   unexplained 0
 ```
 
 "Cut short" are functions that did not finish from any random state (loops, or more than 20,000
