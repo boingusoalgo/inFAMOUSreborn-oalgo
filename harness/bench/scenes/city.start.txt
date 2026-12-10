@@ -1,0 +1,4 @@
+# City: walk the recorded route (bench-saves/city/route.txt, made with run_bench.ps1 -RecordRoute) there and
+# back for the whole run. God Mode, because street gangs attack Cole on the way.
+env=TRAINER_GOD=1
+follow=route.txt

@@ -1,0 +1,10 @@
+# Fight: step left up to the quest giver (Start Mission prompt), press E (TRIANGLE) until the combat music starts.
+# Then, for the whole run: aim (L1) and fire the standard lightning attack (R1) six times, swing the
+# camera a little to the left, again. Cars blow up, Reapers die, Cole dies and the fight restarts at
+# its checkpoint, as in the hand-played runs.
+pre=40,128,128,128,0.3
+press=0x1000
+until=combat\d*_loop
+every=3
+timeout=60
+cycle=0x0C00,12,128,128,128,128,0.4 0x0C00,12,128,128,128,128,0.4 0x0C00,12,128,128,128,128,0.4 0x0C00,12,128,128,128,128,0.4 0x0C00,12,128,128,128,128,0.4 0x0C00,12,128,128,128,128,0.4 0x0400,10,128,128,100,128,0.3 0,0,128,128,128,128,0.1
