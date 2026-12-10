@@ -254,6 +254,15 @@ function Save-Screenshot([string]$path) {
   } catch { }
 }
 
+function Write-Pad([string]$path, [string]$value) {
+  # The game reads this file several times a second; a write that meets its read fails with
+  # "Stream was not readable", so try again for a moment instead of stopping the run.
+  for ($i = 0; $i -lt 20; $i++) {
+    try { [System.IO.File]::WriteAllText($path, $value, [System.Text.Encoding]::ASCII); return } catch { Start-Sleep -Milliseconds 15 }
+  }
+  Write-Warning "could not write $path (pad input skipped once)"
+}
+
 function Stop-Game($proc) {
   if ($proc -and -not $proc.HasExited) { & taskkill /T /F /PID $proc.Id 2>&1 | Out-Null }
   try { [void]$proc.WaitForExit(15000) } catch { }
@@ -275,7 +284,7 @@ function Wait-SceneReady($proc, $log, [bool]$hasPos, $info) {
       if ($l -match "^\[uiov\] dialog open") {
         # Answer it with CROSS (OK / YES), as a player would.
         $dialogs++; Start-Sleep -Milliseconds 500
-        Set-Content -Path $padFile -Value "0x4000" -NoNewline -Encoding ASCII
+        Write-Pad $padFile "0x4000"
         Write-Host "  boot dialog answered: $($l.Substring(0, [math]::Min(90, $l.Length)))"
       }
       elseif ($l -match "^\[TRAINER\] auto restore position: on") { $auto = $true }
@@ -346,10 +355,10 @@ function Start-SceneAction($proc, $log, [string]$file, $info) {
   if ($cfg.pre) {
     foreach ($seg in ($cfg.pre -split "\s+" | Where-Object { $_ })) {
       if ($seg -notmatch "^(\d+),(\d+),(\d+),(\d+),(\d+(?:\.\d+)?)$") { return "bad pre step '$seg' in $file" }
-      Set-Content -Path $padFile -Value "0 0 $($Matches[1]) $($Matches[2]) $($Matches[3]) $($Matches[4])" -NoNewline -Encoding ASCII
+      Write-Pad $padFile "0 0 $($Matches[1]) $($Matches[2]) $($Matches[3]) $($Matches[4])"
       Start-Sleep -Milliseconds ([int](1000 * [double]$Matches[5]))
     }
-    Set-Content -Path $padFile -Value "0 0 128 128 128 128" -NoNewline -Encoding ASCII
+    Write-Pad $padFile "0 0 128 128 128 128"
     Start-Sleep -Milliseconds 1000
     if ($Screenshots -gt 0) { $sd = Join-Path (Split-Path -Parent $log.path) "shots"; New-Item -ItemType Directory -Force -Path $sd | Out-Null; Save-Screenshot (Join-Path $sd "start_pre.jpg") }
   }
@@ -368,7 +377,7 @@ function Start-SceneAction($proc, $log, [string]$file, $info) {
     }
     if ($el -gt [int]$cfg.timeout) { return "the scene did not start (no log line matching '$($cfg.until)' after $n presses of $($cfg.press))" }
     if (((Get-Date) - $last).TotalSeconds -ge [double]$cfg.every) {
-      Set-Content -Path $padFile -Value "$($cfg.press) 20" -NoNewline -Encoding ASCII
+      Write-Pad $padFile "$($cfg.press) 20"
       $n++; $last = Get-Date
       if ($Screenshots -gt 0) { $sd = Join-Path (Split-Path -Parent $log.path) "shots"; New-Item -ItemType Directory -Force -Path $sd | Out-Null; Save-Screenshot (Join-Path $sd ("start_{0:D2}.jpg" -f $n)) }
       if (-not $cfg.until) { $info.start_action = "pressed $($cfg.press)"; return "" }
@@ -378,6 +387,8 @@ function Start-SceneAction($proc, $log, [string]$file, $info) {
 }
 
 # ---- runs ---------------------------------------------------------------------------------------
+# Any error that stops the script closes the game too, so it never keeps running under the next run.
+trap { if ($proc -and -not $proc.HasExited) { Stop-Game $proc }; break }
 $runDirs = @()
 $failures = @()
 try {
@@ -404,7 +415,7 @@ try {
     }
     if ($Unattended) {
       $envs["PAD_FILE"] = Join-Path $dir "pad.txt"
-      Set-Content -Path $envs["PAD_FILE"] -Value "" -NoNewline -Encoding ASCII
+      Write-Pad $envs["PAD_FILE"] ""
       if ($envs.Contains("TRAINER_POS_FILE")) { $envs["TRAINER_POS_AUTO"] = [string]$AutoRestoreFrames } else { $envs.Remove("TRAINER_POS_AUTO") }
     }
 
@@ -495,7 +506,7 @@ try {
         }
         if ($Unattended) {
           while ($step -lt $route.Count -and ((Get-Date) - $tMeasure).TotalSeconds -ge $route[$step][0]) {
-            Set-Content -Path $envs["PAD_FILE"] -Value "0 0 $($route[$step][1]) $($route[$step][2]) 128 128" -NoNewline -Encoding ASCII
+            Write-Pad $envs["PAD_FILE"] "0 0 $($route[$step][1]) $($route[$step][2]) 128 128"
             Write-Host "  stick $($route[$step][1]),$($route[$step][2]) at $($route[$step][0]) s"
             $step++; Start-Sleep -Milliseconds 120   # the game reads the file every 50 ms and empties it
           }
@@ -503,7 +514,7 @@ try {
           if (((Get-Date) - $log.lastGrowth).TotalSeconds -gt $HangSeconds) { $fail = "the log stopped for $HangSeconds s (hung)"; break }
           while ($cycle.Count -gt 0 -and (Get-Date) -ge $cNext) {
             $c = $cycle[$ci]
-            Set-Content -Path $envs["PAD_FILE"] -Value "$($c[0]) $($c[1]) $($c[2]) $($c[3]) $($c[4]) $($c[5])" -NoNewline -Encoding ASCII
+            Write-Pad $envs["PAD_FILE"] "$($c[0]) $($c[1]) $($c[2]) $($c[3]) $($c[4]) $($c[5])"
             $cNext = (Get-Date).AddSeconds([math]::Max(0.1, $c[6]))
             $ci = ($ci + 1) % $cycle.Count; if ($ci -eq 0) { $info.cycles++ }
           }
@@ -512,7 +523,7 @@ try {
             if ($ps.Count -gt 0) { $lastPos = $ps[$ps.Count - 1]; $lastPosT = Get-Date }
             elseif (((Get-Date) - $lastPosT).TotalSeconds -gt 10) { $fail = "no position in the log for 10 s (this build has no TRAINER_POS_LOG?)"; break }
             $cmd = Step-RouteFollower $follower $lastPos
-            if ($cmd -and $cmd -ne $lastStick) { Set-Content -Path $envs["PAD_FILE"] -Value $cmd -NoNewline -Encoding ASCII; $lastStick = $cmd }
+            if ($cmd -and $cmd -ne $lastStick) { Write-Pad $envs["PAD_FILE"] $cmd; $lastStick = $cmd }
             $info.route_laps = $follower.laps
           }
         }
