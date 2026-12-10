@@ -47,7 +47,8 @@ param(
   [int]$AutoRestoreFrames = 240, # -Unattended: frames Cole must be loaded before the position is restored
   [string[]]$GameEnv = @(),      # extra KEY=VALUE settings for the game, on top of launch.txt and the profile (A/B of a switch)
   [int]$Screenshots = 0,         # every this many seconds of warm-up and measuring, save a picture of the screen (shots\)
-  [switch]$RecordRoute           # you walk the scene's route once; it is saved as bench-saves\<scene>\route.txt (needs a save folder)
+  [switch]$RecordRoute,          # you walk the scene's route once; it is saved as bench-saves\<scene>\route.txt (needs a save folder)
+  [switch]$Foreground            # -Unattended: put the game window in front (the old way). By default it starts and stays behind your windows
 )
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -205,7 +206,15 @@ if ($Unattended) {
 [DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr h);
 [DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
 [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra);
+[DllImport("user32.dll")] public static extern bool PrintWindow(System.IntPtr h, System.IntPtr hdc, uint flags);
+[DllImport("user32.dll")] public static extern bool GetClientRect(System.IntPtr h, out RECT r);
+[DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO li);
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+public static uint IdleMs() { var li = new LASTINPUTINFO(); li.cbSize = 8; if (!GetLastInputInfo(ref li)) return 0; return (uint)System.Environment.TickCount - li.dwTime; }
 '@
+  # Starts the game without taking the focus, and switches Windows' background throttling off for it.
+  Add-Type -Path (Join-Path $here "launch.cs")
   # Keep the PC and the display awake for the session (no sleep, no screen lock from idling).
   [void][BenchNative.U]::SetThreadExecutionState([uint32]2147483651)   # ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
 }
@@ -230,16 +239,19 @@ function Read-LogTail($state) {
   } catch { return "" }
 }
 
-# The game itself (inFamousRecomp.exe), a child of the cmd.exe that redirects its logs.
+# The game itself (inFamousRecomp.exe): the process the runner started, or (attended runs) the
+# child of the cmd.exe that redirects its logs.
 function Get-GameProcess([int]$cmdPid) {
+  $p = Get-Process -Id $cmdPid -ErrorAction SilentlyContinue
+  if ($p -and $p.ProcessName -ne "cmd") { return $p }
   $c = Get-CimInstance Win32_Process -Filter "ParentProcessId=$cmdPid" -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($c) { return Get-Process -Id $c.ProcessId -ErrorAction SilentlyContinue }
   return $null
 }
 
-# Puts the game window in front. A window that is not the foreground one can be held to a low
-# frame rate by the graphics driver (NVIDIA's "Background Application Max Frame Rate" gave a flat
-# 30 fps here while the PC was idle and another window had the focus), which ruins the numbers.
+# Puts the game window in front (-Foreground). Not needed any more: a background game window ran at
+# a flat 30 fps because Windows throttles a process whose window is covered (its 1 ms timer stops
+# counting); the runner now switches that off for the game ([BenchNative.Launch]::NoThrottle).
 # Alt is tapped first so Windows lets this process move the focus. Returns whether it worked.
 function Set-GameForeground([int]$cmdPid) {
   $g = Get-GameProcess $cmdPid
@@ -270,10 +282,27 @@ function Send-F9([int]$cmdPid) {
   return $true
 }
 
-# A small JPEG of the primary screen (the game runs full screen), to check afterwards what a run did.
+# A small JPEG of the game window, to check afterwards what a run did. The window draws itself into
+# the picture (PrintWindow), so it works while other windows cover it; failing that, the screen.
 function Save-Screenshot([string]$path) {
   try {
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    if ($script:gameHwnd -and $script:gameHwnd -ne [IntPtr]::Zero) {
+      $rc = New-Object BenchNative.U+RECT
+      if ([BenchNative.U]::GetClientRect($script:gameHwnd, [ref]$rc) -and $rc.Right -gt 16 -and $rc.Bottom -gt 16) {
+        $bmp = New-Object System.Drawing.Bitmap $rc.Right, $rc.Bottom
+        $g = [System.Drawing.Graphics]::FromImage($bmp); $hdc = $g.GetHdc()
+        $ok = [BenchNative.U]::PrintWindow($script:gameHwnd, $hdc, 3)   # PW_CLIENTONLY | PW_RENDERFULLCONTENT
+        $g.ReleaseHdc($hdc)
+        if ($ok) {
+          $w = 960; $h = [int]($rc.Bottom * $w / $rc.Right)
+          $small = New-Object System.Drawing.Bitmap $bmp, $w, $h
+          $small.Save($path, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+          $g.Dispose(); $bmp.Dispose(); $small.Dispose(); return
+        }
+        $g.Dispose(); $bmp.Dispose()
+      }
+    }
     $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
     $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
     $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
@@ -465,27 +494,43 @@ try {
       }
     }
     if ($followFile -or $RecordRoute) { $envs["TRAINER_POS_LOG"] = "6" }
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $env:ComSpec
     $quoted = (@($exe) + $args_ | ForEach-Object { '"' + $_ + '"' }) -join " "
-    $psi.Arguments = "/d /c `"$quoted 1>`"$outLog`" 2>`"$errLog`"`""
-    $psi.WorkingDirectory = $cwd
-    $psi.UseShellExecute = $false
-    foreach ($k in $envs.Keys) { $psi.EnvironmentVariables[$k] = [string]$envs[$k] }
     Write-Host ""
     $tryNote = if ($try -gt 1) { ", try $try of $maxTries" } else { "" }
     Write-Host "Run $r of $Repeat ($Label, scene '$Scene', profile $Profile$tryNote)"
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    $tStart = Get-Date
-    $fail = ""; $info = @{ restore = ""; restore_cm = $null; start_action = ""; foreground = $null }
+    $script:gameHwnd = [IntPtr]::Zero
+    if ($Unattended) {
+      # Started straight from here, its window shown without the focus (unless -Foreground), so you can
+      # keep using the PC. The logs go to the same two files as before.
+      $genv = @{}; foreach ($e in [Environment]::GetEnvironmentVariables().GetEnumerator()) { $genv[[string]$e.Key] = [string]$e.Value }
+      foreach ($k in $envs.Keys) { $genv[[string]$k] = [string]$envs[$k] }
+      $gpid = [BenchNative.Launch]::Start($quoted, $genv, $cwd, (-not $Foreground), $outLog, $errLog)
+      $proc = Get-Process -Id $gpid
+      [void]$proc.Handle   # keep a handle, so the exit code can still be read after the game has gone
+    } else {
+      $psi = New-Object System.Diagnostics.ProcessStartInfo
+      $psi.FileName = $env:ComSpec
+      $psi.Arguments = "/d /c `"$quoted 1>`"$outLog`" 2>`"$errLog`"`""
+      $psi.WorkingDirectory = $cwd
+      $psi.UseShellExecute = $false
+      foreach ($k in $envs.Keys) { $psi.EnvironmentVariables[$k] = [string]$envs[$k] }
+      $proc = [System.Diagnostics.Process]::Start($psi)
+    }
+    $tStart = Get-Date; $samples = 0; $fgSamples = 0; $activeSamples = 0
+    $fail = ""; $info = @{ restore = ""; restore_cm = $null; start_action = ""; foreground = $null; throttle_off = $null }
     $log = @{ path = $errLog; pos = 0L; carry = ""; lastGrowth = (Get-Date) }
     if ($Unattended) {
       Write-Host "  waiting for the game to load the save and reach the start spot (up to $ReadyTimeout s)..."
       $fail = Wait-SceneReady $proc $log ($envs.Contains("TRAINER_POS_FILE")) $info
       if (-not $fail) { Write-Host ("  in the scene after {0:N0} s (position: {1}{2})" -f ((Get-Date) - $tStart).TotalSeconds, $info.restore, $(if ($null -ne $info.restore_cm) { ", $($info.restore_cm) cm off" } else { "" })) }
       if (-not $fail) {
-        $info.foreground = Set-GameForeground $proc.Id
-        if (-not $info.foreground) { Write-Host "  WARNING: could not bring the game window to the front; the driver may cap a background window's frame rate." -ForegroundColor Yellow }
+        $proc.Refresh(); $script:gameHwnd = $proc.MainWindowHandle
+        $info.throttle_off = [BenchNative.Launch]::NoThrottle($proc.Id)
+        if (-not $info.throttle_off) { Write-Host "  WARNING: could not switch off Windows' background throttling for the game; a covered game window may run slow." -ForegroundColor Yellow }
+        if ($Foreground) {
+          $info.foreground = Set-GameForeground $proc.Id
+          if (-not $info.foreground) { Write-Host "  WARNING: could not bring the game window to the front." -ForegroundColor Yellow }
+        }
       }
       if (-not $fail -and $RecordRoute) {
         # Everything the log says from here on is the route.
@@ -533,8 +578,16 @@ try {
       $follower = $null; $lastStick = ""; $lastPos = $null; $lastPosT = Get-Date
       $cycle = @(); if ($info.cycle) { $cycle = $info.cycle }; $ci = 0; $cNext = Get-Date; $info.cycles = 0
       if ($Unattended -and $followFile) { $follower = New-RouteFollower (Read-Route $followFile); $info.route_file = $followFile }
+      # How much of the measuring the game had the focus, and how much of it someone used the PC
+      # (keyboard or mouse in the last 2 s), for judging the numbers afterwards.
+      $samples = 0; $fgSamples = 0; $activeSamples = 0
       while ((Get-Date) -lt $tEnd) {
         if ($proc.HasExited) { break }
+        if ($Unattended -and ((Get-Date) - $tMeasure).TotalSeconds -ge $Warmup) {
+          $samples++
+          if ($script:gameHwnd -ne [IntPtr]::Zero -and [BenchNative.U]::GetForegroundWindow() -eq $script:gameHwnd) { $fgSamples++ }
+          if ([BenchNative.U]::IdleMs() -lt 2000) { $activeSamples++ }
+        }
         if ($Screenshots -gt 0 -and ((Get-Date) - $tMeasure).TotalSeconds -ge $nextShot) {
           Save-Screenshot (Join-Path $dir ("shots\t{0:D3}.jpg" -f [int]$nextShot)); $nextShot += $Screenshots
         }
@@ -581,6 +634,9 @@ try {
       unattended = [bool]$Unattended; try = $try; status = $(if ($fail) { "failed" } else { "ok" }); failure = $fail
       position_restore = $info.restore; position_restore_cm = $info.restore_cm; start_action = $info.start_action; game_foreground = $info.foreground
       route_file = $info.route_file; route_ends_reached = $info.route_laps; action_cycles = $info.cycles
+      background_throttle_off = $info.throttle_off
+      game_focused_pct = $(if ($samples) { [math]::Round(100.0 * $fgSamples / $samples, 1) } else { $null })
+      user_active_pct = $(if ($samples) { [math]::Round(100.0 * $activeSamples / $samples, 1) } else { $null })
       exe = $exe
     }
     $run | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $dir "run.json") -Encoding UTF8
@@ -594,6 +650,7 @@ try {
       continue
     }
     if ($crashed) { Write-Warning "The game closed before the end of the run; the result may be incomplete." }
+    if ($samples -and $activeSamples / $samples -gt 0.05) { Write-Host ("  note: the PC was in use for {0:N0}% of the measuring; that can lower the numbers." -f (100.0 * $activeSamples / $samples)) -ForegroundColor Yellow }
     & $Python (Join-Path $here "parse_log.py") $errLog --measure-seconds $Seconds --out (Join-Path $dir "run.parsed.json") 2>&1 | Write-Host
     $runDirs += $dir
     break
