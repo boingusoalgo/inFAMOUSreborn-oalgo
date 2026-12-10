@@ -4079,7 +4079,7 @@ extern "C" void ps3_audio_core_claim(void)
 /* v249 PS3_FIFO_CORE (default ON since v249; 0 = off): a physical core of its own for the RSX FIFO thread.
  * v249: on by default, gated by its own PS3_FIFO_CORE_MIN_CPUS (default 16) instead of PS3_MAINCORE_MIN_CPUS (20):
  * 9800X3D (16 logical CPUs), main build, 2-round screen vs no reservation: idle +8.1 %, city +12.7 %, fight -1.2 %
- * (noise), FIFO fence wait -70..96 %; main / audio / main+FIFO reservations lost (harness/bench/baselines/2026-12-10-fifo-core.md).
+ * (noise), FIFO fence wait -70..96 %; main / audio / main+FIFO reservations lost (harness/bench/baselines/2026-12-10-fifo-core.md; confirm idle +8.2 %, city +6.1 %, fight +0.5 %).
  * v219f text: a physical core of its own for the RSX FIFO thread.
  * b001/perf218: the main thread's frame-begin fence wait (15-34 % of it) is the FIFO thread still walking, and the
  * FIFO thread shares its P-core's SMT sibling with spinning SPU lanes. ABX 0x2000000 lifts it (in-run A/B).
