@@ -76,8 +76,14 @@ with `run_bench.ps1 -Scene city -RecordRoute` (see `bench\scenes.md`). The city 
 need a build with this branch's trainer (`TRAINER_POS_LOG`, `TRAINER_GOD`), so compare city only
 between builds that have it. `-Screenshots 10` keeps a picture every 10 s of each run.
 
-Leave the PC alone while it runs: the game window and the F9 fallback use the desktop, and other
-load on the PC shows up in the numbers.
+You can keep using the PC while it runs. Unattended runs start the game behind your windows without
+taking the focus, its keyboard and mouse only reach the game while it has the focus, the scripted
+input (PAD_FILE) and the screenshots (the window draws itself, PrintWindow) work while it is covered,
+and Windows' background throttling is switched off for the game process. `-Foreground` brings back
+the old way (game window pulled to the front). Your own load still shows up in the numbers: each
+`run.json` has `user_active_pct` (share of the measuring with keyboard or mouse input in the last
+2 s) and `game_focused_pct`, and the runner prints a note above 5%. Builds without TRAINER_POS_AUTO
+still need the F9 fallback, which takes the focus.
 
 The table, for one set or old against new:
 
