@@ -30,6 +30,7 @@ sys.path.insert(0, ROOT)
 import build
 from ppu_cfg import Image
 from ppu_ops import decode
+import ppu_xlate
 from ppu_xlate import Translator, load_layout
 
 DEF = re.compile(rb'^void func_([0-9A-F]{8})\(ppu_context\* ctx\) \{[^\n]*$', re.M)
@@ -78,7 +79,17 @@ def add_steps(body, addr, end):
     return '\n'.join(out), addr
 
 
-def old_source(addrs, idx, preamble, prefix, lay=None, trace=False, canon_nan=False):
+def summary_table(summaries, addrs):
+    """C table of the summaries of these functions (ppu_diff.c: p2t_summaries)."""
+    m64 = (1 << 64) - 1
+    rows = [f'  {{ 0x{a:08X}u, {{ 0x{acc & m64:X}ull, 0x{acc >> 64:X}ull }}, {{ 0x{chg & m64:X}ull, 0x{chg >> 64:X}ull }} }},'
+            for a in sorted(addrs) if a in summaries for acc, chg in [summaries[a]]]
+    return (['typedef struct { uint32_t addr; uint64_t acc[2], chg[2]; } p2t_summary;',
+             'extern const p2t_summary p2t_summaries[] = {'] + rows + ['  { 0xFFFFFFFFu, { 0, 0 }, { 0, 0 } }', '};',
+            f'extern const unsigned p2t_summary_count = {len(rows)};'])
+
+
+def old_source(addrs, idx, preamble, prefix, lay=None, trace=False, canon_nan=False, summaries=None):
     cache = {}
     if canon_nan:
         key = 'memcpy(&b, &in[i], 4); b = ppu_vbswap32(b);'
@@ -90,6 +101,7 @@ def old_source(addrs, idx, preamble, prefix, lay=None, trace=False, canon_nan=Fa
            'extern "C" void p2t_tail(ppu_context*, uint32_t);',
            'extern "C" void p2t_step(ppu_context*, uint32_t);']
     ok = []
+    targets = set()
     for a in addrs:
         path, s, e = idx[a]
         if path not in cache:
@@ -108,7 +120,9 @@ def old_source(addrs, idx, preamble, prefix, lay=None, trace=False, canon_nan=Fa
                 raise SystemExit(f'{a:08X}: cannot place the trace steps')
         out.append(body)
         ok.append(a)
+        targets.update(int(x, 16) for x in re.findall(r'p2t_call\(ctx, 0x([0-9A-F]{8})u\)', body))
     out.append('extern "C" {')
+    out += summary_table(summaries or {}, targets | set(ok))
     for a in ok:
         out.append(f'void {prefix}{a:08X}(ppu_context*);')
     out.append('typedef struct { uint32_t addr; void (*oldf)(ppu_context*); void (*newf)(ppu_context*); } p2t_test;')
@@ -136,6 +150,7 @@ def worker_init(a):
     _W['img'] = Image(a.elf)
     _W['lay'] = load_layout(a.layout)
     _W['idx'], _W['preamble'] = index_installed(a.installed)
+    _W['summaries'] = a.summaries
 
 
 def build_batch(name, addrs, trace):
@@ -144,7 +159,9 @@ def build_batch(name, addrs, trace):
     work = os.path.join(a.work, name)
     os.makedirs(work, exist_ok=True)
     tr = Translator(_W['img'], _W['lay'], hooks=True, trace=trace)
-    src, ok = old_source(addrs, _W['idx'], _W['preamble'], tr.prefix, tr.lay, trace, a.canon_nan)
+    tr.summaries = _W['summaries']
+    tr.lazy = not a.no_summaries
+    src, ok = old_source(addrs, _W['idx'], _W['preamble'], tr.prefix, tr.lay, trace, a.canon_nan, tr.summaries)
     with open(os.path.join(work, 'old.cpp'), 'w', encoding='latin-1') as fh:
         fh.write(src)
     with open(os.path.join(work, 'new.ll'), 'w') as fh:
@@ -261,6 +278,8 @@ def main():
     ap.add_argument('--nan', action='store_true')
     ap.add_argument('--canon-nan', action='store_true')
     ap.add_argument('--keep', action='store_true')
+    ap.add_argument('--no-summaries', action='store_true',
+                    help='test the translation without the per-callee register summaries')
     ap.add_argument('--trace', action='store_true', help='compare the context before every instruction (to locate a mismatch)')
     ap.add_argument('--work', default='/tmp/ppu_tests')
     ap.add_argument('--cc', default='clang')
@@ -273,6 +292,11 @@ def main():
     tr = Translator(Image(a.elf), lay)
     idx, _ = index_installed(a.installed)
     cand = [s for s in lay.order if s in idx and tr.lift(s) is not None]
+    a.summaries = {}
+    if not a.no_summaries:
+        # of the whole program, as the build computes them: every function the translator takes
+        a.summaries = ppu_xlate.program_summaries(a.elf, a.layout, a.jobs)
+        print(ppu_xlate.summary_stats(a.summaries), flush=True)
     if a.only:
         want = {int(x, 16) for x in a.only.split(',')}
         cand = [s for s in cand if s in want]

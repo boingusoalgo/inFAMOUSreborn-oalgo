@@ -30,6 +30,7 @@ import build
 import run_tests
 from ppu_cfg import Image
 from ppu_ops import decode
+import ppu_xlate
 from ppu_xlate import Translator, load_layout
 
 
@@ -84,6 +85,12 @@ def main():
     ap.add_argument('--states', type=int, default=4)
     ap.add_argument('--cc', default='clang')
     ap.add_argument('--any-compiler', action='store_true', help='allow a clang other than the pinned one')
+    ap.add_argument('--no-summaries', action='store_true',
+                    help='new side without the per-callee register summaries (every register is written '
+                         'back and reloaded around every call)')
+    ap.add_argument('--vs-no-summaries', action='store_true',
+                    help='time the new translation against itself without the register summaries, in place '
+                         'of the old code (the "old" columns are then the translation without summaries)')
     ap.add_argument('--out', help='write the per-function table here')
     a = ap.parse_args()
     build.check_compiler(a.cc, a.any_compiler)
@@ -93,6 +100,10 @@ def main():
     src_dir = old_passes(a.installed, a.work, a.list) if a.old == 'installed' else a.installed
     idx, preamble = run_tests.index_installed(src_dir)
     tr = Translator(img, lay, hooks=True)
+    tr.lazy = not a.no_summaries
+    if not a.no_summaries:
+        tr.summaries = ppu_xlate.program_summaries(a.elf, a.layout)
+        print(ppu_xlate.summary_stats(tr.summaries), flush=True)
     addrs = [s for s in want if s in idx and s in lay.funcs and tr.lift(s) is not None]
     src, ok = run_tests.old_source(addrs, idx, preamble, tr.prefix)
     with open(os.path.join(a.work, 'old.cpp'), 'w', encoding='latin-1') as fh:
@@ -101,8 +112,23 @@ def main():
         fh.write(tr.module(ok, 'bench'))
     fl = build.flags()
     sem = build.build_sem(a.cc, a.work, fl, lean=(a.old == 'installed'))
-    sh([a.cc, '-c', '-x', 'c++', os.path.join(a.work, 'old.cpp'), '-I', a.installed, *fl, *build.FP_FLAGS,
-        *build.OLD_FLAGS, '-o', os.path.join(a.work, 'old.o')])
+    if a.vs_no_summaries:
+        base = Translator(img, lay, prefix='p2n_', hooks=True)
+        base.lazy = False
+        with open(os.path.join(a.work, 'old.ll'), 'w') as fh:
+            fh.write(base.module(ok, 'bench_nosum'))
+        build.compile_ll(a.cc, os.path.join(a.work, 'old.ll'), sem, fl)
+        rows = ''.join(f'void p2n_{x:08X}(ppu2_context*); void {tr.prefix}{x:08X}(ppu2_context*);\n' for x in ok)
+        tab = ''.join(f'  {{ 0x{x:08X}u, p2n_{x:08X}, {tr.prefix}{x:08X} }},\n' for x in ok)
+        with open(os.path.join(a.work, 'table.c'), 'w') as fh:
+            fh.write('#include "ppu2.h"\n' + rows + 'typedef struct { uint32_t addr; ppu2_fn oldf; ppu2_fn newf; } p2t_test;\n'
+                     f'const p2t_test p2t_tests[] = {{\n{tab}}};\nconst unsigned p2t_test_count = {len(ok)};\n')
+        sh([a.cc, '-c', '-I', os.path.join(ROOT, 'rt'), os.path.join(a.work, 'table.c'), '-o', os.path.join(a.work, 'table.o')])
+        sh(['ld', '-r', os.path.join(a.work, 'old.o'), os.path.join(a.work, 'table.o'), '-o', os.path.join(a.work, 'old2.o')])
+        os.replace(os.path.join(a.work, 'old2.o'), os.path.join(a.work, 'old.o'))
+    else:
+        sh([a.cc, '-c', '-x', 'c++', os.path.join(a.work, 'old.cpp'), '-I', a.installed, *fl, *build.FP_FLAGS,
+            *build.OLD_FLAGS, '-o', os.path.join(a.work, 'old.o')])
     build.compile_ll(a.cc, os.path.join(a.work, 'new.ll'), sem, fl)
     exe = os.path.join(a.work, 'ppu_bench')
     sh([a.cc, '-O2', '-I', os.path.join(ROOT, 'rt'), os.path.join(HERE, 'ppu_bench.c'), os.path.join(a.work, 'old.o'),
