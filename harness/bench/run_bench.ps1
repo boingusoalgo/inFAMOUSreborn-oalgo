@@ -26,7 +26,7 @@
 param(
   [Parameter(Mandatory = $true)][string]$Scene,
   [string]$Install = "",
-  [ValidateSet("timing", "breakdown", "capture")][string]$Profile = "timing",
+  [ValidateSet("timing", "breakdown", "capture", "spuwait")][string]$Profile = "timing",
   [int]$Seconds = 120,
   [int]$Warmup = 20,
   [int]$Repeat = 3,
@@ -45,6 +45,7 @@ param(
   [int]$HangSeconds = 60,       # -Unattended: no new log output for this long = the game hung
   [int]$Retries = 2,            # -Unattended: extra tries for a run that failed
   [int]$AutoRestoreFrames = 240, # -Unattended: frames Cole must be loaded before the position is restored
+  [string[]]$GameEnv = @(),      # extra KEY=VALUE settings for the game, on top of launch.txt and the profile (A/B of a switch)
   [int]$Screenshots = 0,         # every this many seconds of warm-up and measuring, save a picture of the screen (shots\)
   [switch]$RecordRoute           # you walk the scene's route once; it is saved as bench-saves\<scene>\route.txt (needs a save folder)
 )
@@ -104,6 +105,16 @@ foreach ($line in Get-Content $profFile) {
   $profEnv[$l.Substring(0, $i)] = $l.Substring($i + 1)
 }
 foreach ($k in $profEnv.Keys) { $envs[$k] = $profEnv[$k] }
+# -GameEnv: one "K=V" per item; a single item may also hold several separated by ";" (easier to pass
+# through powershell -File).
+$extraEnv = [ordered]@{}
+foreach ($item in $GameEnv) {
+  foreach ($kv in ($item -split ";")) {
+    $l = $kv.Trim(); $i = $l.IndexOf("="); if ($i -lt 1) { continue }
+    $extraEnv[$l.Substring(0, $i)] = $l.Substring($i + 1)
+  }
+}
+foreach ($k in $extraEnv.Keys) { $envs[$k] = $extraEnv[$k] }
 if ($Affinity) { $envs["PS3_AFFINITY"] = $Affinity }
 # Per-scene saves: the game keeps one save, so each scene keeps its own copy of the savedata folder.
 # Every run gets a fresh copy of it (SAVEDATA_ROOT), so autosaves during a run never change the scene.
@@ -192,6 +203,7 @@ if ($Unattended) {
 [DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h);
 [DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int cmd);
 [DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr h);
+[DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
 [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra);
 '@
   # Keep the PC and the display awake for the session (no sleep, no screen lock from idling).
@@ -223,6 +235,24 @@ function Get-GameProcess([int]$cmdPid) {
   $c = Get-CimInstance Win32_Process -Filter "ParentProcessId=$cmdPid" -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($c) { return Get-Process -Id $c.ProcessId -ErrorAction SilentlyContinue }
   return $null
+}
+
+# Puts the game window in front. A window that is not the foreground one can be held to a low
+# frame rate by the graphics driver (NVIDIA's "Background Application Max Frame Rate" gave a flat
+# 30 fps here while the PC was idle and another window had the focus), which ruins the numbers.
+# Alt is tapped first so Windows lets this process move the focus. Returns whether it worked.
+function Set-GameForeground([int]$cmdPid) {
+  $g = Get-GameProcess $cmdPid
+  if (-not $g -or $g.MainWindowHandle -eq [IntPtr]::Zero) { return $false }
+  $h = $g.MainWindowHandle
+  foreach ($i in 1..3) {
+    if ([BenchNative.U]::GetForegroundWindow() -eq $h) { return $true }
+    if ([BenchNative.U]::IsIconic($h)) { [void][BenchNative.U]::ShowWindow($h, 9) }
+    [BenchNative.U]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [BenchNative.U]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+    [void][BenchNative.U]::SetForegroundWindow($h)
+    Start-Sleep -Milliseconds 300
+  }
+  return ([BenchNative.U]::GetForegroundWindow() -eq $h)
 }
 
 # Older builds have no TRAINER_POS_AUTO: press F9 in the game window (the trainer reads F9 only
@@ -447,12 +477,16 @@ try {
     Write-Host "Run $r of $Repeat ($Label, scene '$Scene', profile $Profile$tryNote)"
     $proc = [System.Diagnostics.Process]::Start($psi)
     $tStart = Get-Date
-    $fail = ""; $info = @{ restore = ""; restore_cm = $null; start_action = "" }
+    $fail = ""; $info = @{ restore = ""; restore_cm = $null; start_action = ""; foreground = $null }
     $log = @{ path = $errLog; pos = 0L; carry = ""; lastGrowth = (Get-Date) }
     if ($Unattended) {
       Write-Host "  waiting for the game to load the save and reach the start spot (up to $ReadyTimeout s)..."
       $fail = Wait-SceneReady $proc $log ($envs.Contains("TRAINER_POS_FILE")) $info
       if (-not $fail) { Write-Host ("  in the scene after {0:N0} s (position: {1}{2})" -f ((Get-Date) - $tStart).TotalSeconds, $info.restore, $(if ($null -ne $info.restore_cm) { ", $($info.restore_cm) cm off" } else { "" })) }
+      if (-not $fail) {
+        $info.foreground = Set-GameForeground $proc.Id
+        if (-not $info.foreground) { Write-Host "  WARNING: could not bring the game window to the front; the driver may cap a background window's frame rate." -ForegroundColor Yellow }
+      }
       if (-not $fail -and $RecordRoute) {
         # Everything the log says from here on is the route.
         $null = Read-LogTail $log; $recStart = $log.pos
@@ -542,10 +576,10 @@ try {
       measure_seconds = $Seconds; warmup_seconds = $Warmup; res_scale = $ResScale; affinity = $Affinity
       started = $tStart.ToString("s"); measure_started = $tMeasure.ToString("s")
       game_exited_early = $crashed
-      profile_env = $profEnv; sysinfo = (Split-Path -Leaf $sysPath); save_dir = $SaveDir; save_name = $SaveName
+      profile_env = $profEnv; game_env = $extraEnv; sysinfo = (Split-Path -Leaf $sysPath); save_dir = $SaveDir; save_name = $SaveName
       position_file = $(if ($envs.Contains("TRAINER_POS_FILE")) { $envs["TRAINER_POS_FILE"] } else { "" })
       unattended = [bool]$Unattended; try = $try; status = $(if ($fail) { "failed" } else { "ok" }); failure = $fail
-      position_restore = $info.restore; position_restore_cm = $info.restore_cm; start_action = $info.start_action
+      position_restore = $info.restore; position_restore_cm = $info.restore_cm; start_action = $info.start_action; game_foreground = $info.foreground
       route_file = $info.route_file; route_ends_reached = $info.route_laps; action_cycles = $info.cycles
       exe = $exe
     }
