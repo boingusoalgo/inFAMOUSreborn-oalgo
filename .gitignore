@@ -54,3 +54,9 @@ __pycache__/
 *.pyc
 *.pre_*
 *.bak
+
+# rebuild harness output (harness/README.md)
+/bench-results/
+infamous-recomp/captures/
+*.ps3cap
+infamous-recomp/trainer-position.txt

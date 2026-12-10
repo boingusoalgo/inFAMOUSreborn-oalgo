@@ -180,6 +180,15 @@ endif()
 list(LENGTH RECOMP_SOURCES RECOMP_SOURCE_COUNT)
 message(STATUS "Lifted sources:  ${RECOMP_SOURCE_COUNT} file(s)")
 
+# PORT_CAPTURE (default OFF): the capture build for the rebuild harness (harness/README.md). Adds SPU job
+# capture and replay (PS3CAP_SPU, PS3CAP_REPLAY) and guest-memory snapshots (PS3CAP_MEMSNAP); see
+# ps3recomp/runtime/spu/spu_capture_glue.c. Use a separate build folder: with OFF nothing changes.
+option(PORT_CAPTURE "Capture build for the rebuild harness: SPU job capture/replay, memory snapshots" OFF)
+if(PORT_CAPTURE)
+    add_compile_definitions(PS3CAP=1)
+    message(STATUS "Capture build:   ON (PS3CAP) -- not for playing or timing")
+endif()
+
 # ---------------------------------------------------------------------------
 # ps3recomp runtime library
 # ---------------------------------------------------------------------------
@@ -483,6 +492,7 @@ set(PORT_GAME_SOURCES
     main.cpp
     stubs.cpp
     trainer.cpp      # F10 in-game trainer (trainer.h)
+    trainer_keys.c   # its F7 / F9 position keys
 )
 
 add_executable(${PROJECT_NAME}

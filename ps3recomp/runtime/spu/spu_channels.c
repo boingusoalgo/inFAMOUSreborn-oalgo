@@ -864,6 +864,10 @@ volatile unsigned g_spu_putllc_sync_hit = 0;
 #define SPU_JOB_RETURN_LS   0x3FF00u
 
 /* Returns 1 if `cmd` is an atomic line op and was handled here, else 0. */
+#if defined(PS3CAP)   /* capture build: the function below becomes the _cap_impl, wrapped after it */
+#  include "spu_capture_glue.h"
+#  define spu_mfc_atomic spu_mfc_atomic_cap_impl
+#endif
 static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
 {
     /* Classify FIRST. Every MFC_Cmd write lands here, and only the switch at
@@ -1370,6 +1374,14 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         return 0;
     }
 }
+#if defined(PS3CAP)
+#  undef spu_mfc_atomic
+static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+{
+    if (__builtin_expect(g_ps3cap_spu_hot, 0)) return ps3cap_spu_atomic(ctx, cmd, spu_mfc_atomic_cap_impl);
+    return spu_mfc_atomic_cap_impl(ctx, cmd);
+}
+#endif
 
 static int channel_is_mfc(uint32_t ch)
 {
@@ -1393,6 +1405,9 @@ static void spu_wrch_impl(spu_context* ctx, uint32_t channel, u128 value);
 static int s_wrch_fast = -1;   /* v98f wrch fast path */
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
 {
+#if defined(PS3CAP)
+    if (__builtin_expect(g_ps3cap_spu_hot, 0) && ps3cap_spu_wrch(ctx, channel, value._u32[0])) return;
+#endif
     /* v98f wrch fast path: MFC_LSA/EAH/EAL/Size/TagID and MFC_WrTagMask are plain stores into the
      * context (mfc_channel_write); a DMA issues 5 of them before its MFC_Cmd (w6/w10: 27-39M wrch
      * per 10 s). Skip the [LANEPROF] rdtsc pair, the channel classification and the mfc_for()
@@ -1656,6 +1671,15 @@ static u128 spu_rdch_impl(spu_context* ctx, uint32_t channel);
 /* v96a [LANEPROF]: time channel reads of policy-module runs. */
 u128 spu_rdch(spu_context* ctx, uint32_t channel)
 {
+#if defined(PS3CAP)
+    if (__builtin_expect(g_ps3cap_spu_hot, 0)) {
+        uint32_t cv;
+        if (ps3cap_spu_rdch_pre(ctx, channel, &cv)) return spu_make_preferred_u32(cv);
+        const u128 cr = spu_rdch_impl(ctx, channel);
+        ps3cap_spu_rdch_post(ctx, channel, cr._u32[0]);
+        return cr;
+    }
+#endif
     uint64_t t0 = spu_lp_begin();
     u128 r = spu_rdch_impl(ctx, channel);
     spu_lp_end(t0, LP_RDCH);
@@ -1747,6 +1771,10 @@ static u128 spu_rdch_impl(spu_context* ctx, uint32_t channel)
 /* ===========================================================================
  * Channel count (rchcnt) -- how many entries can be read/written right now
  * ===========================================================================*/
+#if defined(PS3CAP)   /* capture build: the function below becomes the _cap_impl, wrapped after it */
+#  define spu_rchcnt spu_rchcnt_cap_impl
+static
+#endif
 uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
 {
     /* SPU_WHOPOLLS=<n>: rchcnt/park accounting PER SPU, printed every n calls
@@ -1939,6 +1967,20 @@ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
     default:                 return 1;  /* default: channel ready */
     }
 }
+#if defined(PS3CAP)
+#  undef spu_rchcnt
+uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
+{
+    if (__builtin_expect(g_ps3cap_spu_hot, 0)) {
+        uint32_t cv;
+        if (ps3cap_spu_rchcnt_pre(ctx, channel, &cv)) return cv;
+        cv = spu_rchcnt_cap_impl(ctx, channel);
+        ps3cap_spu_rchcnt_post(ctx, channel, cv);
+        return cv;
+    }
+    return spu_rchcnt_cap_impl(ctx, channel);
+}
+#endif
 
 /* ===========================================================================
  * Indirect-branch dispatch + function registry
@@ -2635,6 +2677,9 @@ void spu_wws_job_refresh_ovl(spu_context* ctx, uint32_t pc);
  * -DSPU_REFRESH_OVL_OUTLINE = old. */
 static inline __attribute__((always_inline)) void spu_wws_job_refresh_ovl_fast(spu_context* ctx, uint32_t pc)
 {
+#if defined(PS3CAP)
+    if (__builtin_expect(g_ps3cap_on, 0)) ps3cap_spu_dispatch(ctx, pc);
+#endif
 #if !defined(SPU_REFRESH_OVL_OUTLINE)
     if ((ctx->image_id != 1 && ctx->image_id != 2) || pc < 0x4000 || pc >= 0x3E000) return;
     if (__builtin_expect(g_wws_job_lifted > 0, 1)) {
@@ -2651,6 +2696,9 @@ static inline __attribute__((always_inline)) void spu_wws_job_refresh_ovl_fast(s
 }
 void spu_wws_job_refresh_ovl(spu_context* ctx, uint32_t pc)
 {
+#if defined(PS3CAP)
+    if (__builtin_expect(g_ps3cap_on, 0)) ps3cap_spu_dispatch(ctx, pc);   /* also reached directly (drain, _mt) */
+#endif
     if ((ctx->image_id != 1 && ctx->image_id != 2) || pc < 0x4000 || pc >= 0x3E000) return;
     if (g_wws_job_lifted < 0) { const char* e = getenv("WWS_JOB_LIFTED"); g_wws_job_lifted = (e && *e == '0') ? 0 : 1;
         fprintf(stderr, "[spu-ovl] lifted WWS job modules: %s\n", g_wws_job_lifted ? "ON" : "OFF (WWS_JOB_LIFTED=0)"); }
