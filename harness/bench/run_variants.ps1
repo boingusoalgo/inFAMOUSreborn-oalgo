@@ -13,7 +13,8 @@
 .NOTES
   A variant is "label|exe|settings": label without "_" or spaces; exe relative to the install or
   absolute (empty = the one in installer\launch.txt); settings "KEY=VALUE;KEY=VALUE" (may be empty).
-  The first variant is the reference. Results go to -Out (default <install>\bench-results\<Name>):
+  The first variant is the reference; a single variant just gets a table per scene (a speed check).
+  Defaults follow the fast workflow: scenes city + fight, fight capped at 60 s (-SceneSeconds). Results go to -Out (default <install>\bench-results\<Name>):
   the run folders, progress.log, cmp_<ref>_<label>_<scene>.md and summary.md.
   A run that fails is retried by run_bench.ps1; a variant that still has fewer runs just has fewer.
 #>
@@ -21,8 +22,9 @@
 param(
   [Parameter(Mandatory = $true)][string[]]$Variants,
   [string]$Install = "",
-  [string[]]$Scenes = @("city", "fight", "idle"),
+  [string[]]$Scenes = @("city", "fight"),   # idle only for rendering / vertex-cache changes
   [int]$Rounds = 5,
+  [string]$SceneSeconds = "fight=60",      # passed to run_bench_all.ps1: measuring cap per scene
   [string]$Profile = "timing",
   [string]$Name = "",
   [string]$Out = "",
@@ -55,7 +57,7 @@ foreach ($v in $Variants) {
   if ($exe -and -not (Test-Path $exe)) { throw "Variant '$($p[0])': no such exe: $exe" }
   $vars += [ordered]@{ label = $p[0]; exe = $exe; env = $(if ($p.Count -gt 2) { $p[2].Trim() } else { "" }) }
 }
-if ($vars.Count -lt 2) { throw "Give at least two variants (the first is the reference)." }
+if ($vars.Count -lt 1) { throw "Give at least one variant (with several, the first is the reference)." }
 
 $progress = Join-Path $Out "progress.log"
 function Note([string]$s) { $line = "{0} {1}" -f (Get-Date -Format "HH:mm:ss"), $s; Write-Host $line; Add-Content -Path $progress -Value $line -Encoding UTF8 }
@@ -69,7 +71,7 @@ for ($round = 1; $round -le $Rounds; $round++) {
     $n++
     $a = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $here "run_bench_all.ps1"),
            "-Label", $v.label, "-Repeat", "1", "-Profile", $Profile, "-Install", $Install, "-Out", $Out, "-Python", $Python,
-           "-Scenes", ($Scenes -join ","))
+           "-Scenes", ($Scenes -join ","), "-SceneSeconds", $SceneSeconds)
     if ($v.exe) { $a += @("-Exe", $v.exe) }
     if ($v.env) { $a += @("-GameEnv", $v.env) }
     if ($Screenshots -gt 0) { $a += @("-Screenshots", $Screenshots) }
@@ -92,6 +94,12 @@ foreach ($v in $vars) { $md += "- ``$($v.label)``: exe $(if ($v.exe) { $v.exe } 
 $ref = $vars[0]
 foreach ($s in $Scenes) {
   $aDirs = Get-RunDirs $ref.label $s
+  if ($vars.Count -eq 1 -and $aDirs) {   # one variant: a plain table (a speed check of one build)
+    $one = Join-Path $Out "budget_$($ref.label)_$s.md"
+    & $Python (Join-Path $here "budget.py") --a @aDirs --label-a $ref.label --md $one | Out-Null
+    $md += ""; $md += "## ${s}: $($ref.label)"; $md += ""
+    if (Test-Path $one) { $md += (Get-Content $one) }
+  }
   foreach ($v in $vars | Select-Object -Skip 1) {
     $bDirs = Get-RunDirs $v.label $s
     if (-not $aDirs -or -not $bDirs) { $md += ""; $md += "## ${s}: $($ref.label) against $($v.label)"; $md += ""; $md += "No completed runs for one side."; continue }
