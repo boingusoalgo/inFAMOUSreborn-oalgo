@@ -98,7 +98,7 @@ foreach ($s in $Scenes) {
     $one = Join-Path $Out "budget_$($ref.label)_$s.md"
     & $Python (Join-Path $here "budget.py") --a @aDirs --label-a $ref.label --md $one | Out-Null
     $md += ""; $md += "## ${s}: $($ref.label)"; $md += ""
-    if (Test-Path $one) { $md += (Get-Content $one) }
+    if (Test-Path $one) { $md += (Get-Content -Encoding UTF8 $one) }
   }
   foreach ($v in $vars | Select-Object -Skip 1) {
     $bDirs = Get-RunDirs $v.label $s
@@ -106,7 +106,7 @@ foreach ($s in $Scenes) {
     $cmp = Join-Path $Out "cmp_$($ref.label)_$($v.label)_$s.md"
     & $Python (Join-Path $here "budget.py") --a @aDirs --b @bDirs --label-a $ref.label --label-b $v.label --md $cmp | Out-Null
     $md += ""; $md += "## ${s}: $($ref.label) against $($v.label)"; $md += ""
-    if (Test-Path $cmp) { $md += (Get-Content $cmp) }
+    if (Test-Path $cmp) { $md += (Get-Content -Encoding UTF8 $cmp) }
   }
 }
 $sumPath = Join-Path $Out "summary.md"
