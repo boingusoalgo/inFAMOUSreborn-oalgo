@@ -32,6 +32,7 @@ param(
   [int]$HangSeconds = 60,
   [int]$Screenshots = 0,
   [string]$GameEnv = "",   # extra game settings for every run: "KEY=VALUE;KEY=VALUE" (see run_bench.ps1 -GameEnv)
+  [string]$SceneSeconds = "fight=60",   # measuring cap per scene: "scene=S,scene=S"; scenes not named keep run_bench.ps1's default (120)
   [string]$Python = "python"
 )
 $ErrorActionPreference = "Stop"
@@ -68,6 +69,10 @@ foreach ($j in $jobs) {
   if ($Exe) { $a += @("-Exe", (Resolve-Path $Exe).Path) }
   if ($Affinity) { $a += @("-Affinity", $Affinity) }
   if ($Screenshots -gt 0) { $a += @("-Screenshots", $Screenshots) }
+  foreach ($ss in ($SceneSeconds -split "[,;]")) {
+    $kv = $ss.Trim() -split "=", 2
+    if ($kv.Count -eq 2 -and $kv[0].Trim() -eq $j.scene) { $a += @("-Seconds", [int]$kv[1].Trim()) }
+  }
   if ($GameEnv) { $a += @("-GameEnv", $GameEnv) }
   Write-Host ""
   Write-Host "=== $($j.scene) ($($j.profile), $($j.repeat) run(s)) ==="
