@@ -7797,7 +7797,12 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
 
     /* Viewport epilogue (see the render_frame notes this logic came from):
      * x/y identity, z lane remaps GL clip z when the guest programs one. */
-    float* vpx = (float*)(dst + RSX_MAX_VERTEX_CONSTANTS * 16);
+    /* v257: the epilogue is built in a local and copied into the constant slot once (below). dst is the mapped
+     * upload heap -- write-combined memory: the DLSS / FSR hooks read posscale/posoffset back and the jitter did a
+     * read-modify-write, and every such read is an uncached load. That made vp_record_cb 50 % of the FIFO thread
+     * with any upscaler or FSR frame generation on (FIFO walk 8.6 -> ~19 ms/frame at 4K, city). */
+    float vpl[8];
+    float* vpx = vpl;
     const float* vs_ = st->viewport_scale;
     const float* vo_ = st->viewport_offset;
     vpx[0] = vpx[1] = vpx[3] = 1.0f;
@@ -7860,6 +7865,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
         if (dlss_q) rsx_dlss_jitter_ndc(&vpx[4], &vpx[5]);
     }
 #endif
+    memcpy(dst + RSX_MAX_VERTEX_CONSTANTS * 16, vpl, sizeof vpl);   /* v257: one write into the constant slot */
 
     /* VPC_DUMP_FP=<hex fp>: for the first 3 draws using that fragment program,
      * print the vertex constants a world*viewproj VP reads (c256..c269, c464..c467),
