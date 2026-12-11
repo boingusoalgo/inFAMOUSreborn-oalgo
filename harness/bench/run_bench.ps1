@@ -26,7 +26,7 @@
 param(
   [Parameter(Mandatory = $true)][string]$Scene,
   [string]$Install = "",
-  [ValidateSet("timing", "breakdown", "capture", "spuwait")][string]$Profile = "timing",
+  [ValidateSet("timing", "breakdown", "capture", "spuwait", "mainprof")][string]$Profile = "timing",
   [int]$Seconds = 120,
   [int]$Warmup = 20,
   [int]$Repeat = 3,

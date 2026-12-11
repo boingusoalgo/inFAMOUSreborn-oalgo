@@ -4520,15 +4520,36 @@ static void prof_report(ProfTable* t, int rows)
     {
         const uint32_t FN = 1u << 14; double cov = 0; int nfn = 0;
         for (uint32_t j = 0; j < FN; j++) if (t->fkey[j]) nfn++;
-        const int frows = rows >= 100 ? 60 : 40;
-        for (int r = 0; r < frows; r++) {
-            uint32_t best = 0; int bi = -1;
-            for (uint32_t j = 0; j < FN; j++) if (t->fkey[j] && t->fct[j] > best) { best = t->fct[j]; bi = (int)j; }
-            if (bi < 0) break;
-            const uint32_t fk = t->fkey[bi] - 1;
-            const double p = t->tot ? 100.0 * best / (double)t->tot : 0.0; cov += p;
-            fprintf(stderr, "[PROF-FN] %s %5.2f%% fn %08X%s\n", t->name, p, fk & 0x7FFFFFFFu, (fk & 0x80000000u) ? " dll" : "");
-            t->fct[bi] = 0;
+        /* PS3_PROF_FN_ROWS=<n>|all (default 40, 60 for big tables): rows per window. "all" prints every
+         * function unsorted (one pass, no top-N search), so the coverage is 100% and a script can bucket the
+         * whole main-thread profile. A [PROF-FN] <thread> tail line gives the unlisted rest, split exe / dll. */
+        static int s_fn_rows = -2;
+        if (s_fn_rows == -2) { const char* e = getenv("PS3_PROF_FN_ROWS");
+            s_fn_rows = !e || !*e ? 0 : ((e[0] | 32) == 'a' ? -1 : atoi(e)); }
+        if (s_fn_rows < 0) {
+            for (uint32_t j = 0; j < FN; j++) {
+                if (!t->fkey[j] || !t->fct[j]) continue;
+                const uint32_t fk = t->fkey[j] - 1;
+                const double p = t->tot ? 100.0 * t->fct[j] / (double)t->tot : 0.0; cov += p;
+                fprintf(stderr, "[PROF-FN] %s %5.3f%% fn %08X%s\n", t->name, p, fk & 0x7FFFFFFFu, (fk & 0x80000000u) ? " dll" : "");
+                t->fct[j] = 0;
+            }
+        } else {
+            const int frows = s_fn_rows > 0 ? s_fn_rows : (rows >= 100 ? 60 : 40);
+            for (int r = 0; r < frows; r++) {
+                uint32_t best = 0; int bi = -1;
+                for (uint32_t j = 0; j < FN; j++) if (t->fkey[j] && t->fct[j] > best) { best = t->fct[j]; bi = (int)j; }
+                if (bi < 0) break;
+                const uint32_t fk = t->fkey[bi] - 1;
+                const double p = t->tot ? 100.0 * best / (double)t->tot : 0.0; cov += p;
+                fprintf(stderr, "[PROF-FN] %s %5.2f%% fn %08X%s\n", t->name, p, fk & 0x7FFFFFFFu, (fk & 0x80000000u) ? " dll" : "");
+                t->fct[bi] = 0;
+            }
+            uint64_t rest_exe = 0, rest_dll = 0;
+            for (uint32_t j = 0; j < FN; j++) if (t->fkey[j] && t->fct[j]) {
+                if ((t->fkey[j] - 1) & 0x80000000u) rest_dll += t->fct[j]; else rest_exe += t->fct[j]; }
+            if (t->tot) fprintf(stderr, "[PROF-FN] %s tail: unlisted %.2f%% exe %.2f%% dll\n", t->name,
+                                100.0 * rest_exe / (double)t->tot, 100.0 * rest_dll / (double)t->tot);
         }
         fprintf(stderr, "[PROF-FN] %s: top rows cover %.1f%% of %llu samples (%d distinct functions)\n", t->name, cov,
                 (unsigned long long)t->tot, nfn);
