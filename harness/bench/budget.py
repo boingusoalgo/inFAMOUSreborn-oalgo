@@ -14,9 +14,11 @@ Rows (milliseconds per frame unless marked):
   RSX fence wait (main thread)      [RFBOUND] fence: main thread waiting on the FIFO / render thread (RFBOUND=1)
   main-thread guest code (derived)  frame - job wait - fence wait. An estimate: job wait counts all PPU
                                     threads, so this under-reads when other threads also wait
-  w16 poll inside job wait          [LANEPROF] "during PPU taskwait" of the --guest-wids lanes (default 16:
-                                    the BatchJobList poll, func_00287058, which is main-thread game code),
-                                    per frame. Moved from job wait to game code in the two rows below
+  w16 poll inside job wait          [TWTHR] wait of the main guest thread (host tid from "[PCORE] main guest
+                                    thread (hosttid N)") on the --guest-wids workloads (default 16: the
+                                    BatchJobList poll, func_00287058, which is main-thread game code), per
+                                    frame. Moved from job wait to game code in the two rows below. Only
+                                    spuwait/breakdown runs print [TWTHR] (LANEPROF=1); timing runs show none
   main-thread game code incl. w16   guest code (derived) + w16 poll
   SPU job wait, real                job wait - w16 poll
   render thread CPU / GPU           [FRAMEPCT] rcpu / gpu
@@ -70,18 +72,16 @@ GUEST_WIDS = {16}   # job-wait lanes whose time is really main-thread game code 
 
 
 def guest_wid_ms_per_frame(r: dict) -> float | None:
-    """[LANEPROF] taskwait ms of the GUEST_WIDS lanes, per frame. Each window covers 10 s; frames per
-    window come from the mean fps of the [FRAMEPCT] windows in the (trimmed) run."""
-    lp = [x for x in r["laneprof"] if x["w"] in GUEST_WIDS and x.get("taskwait_ms") is not None]
-    if not lp or not r["framepct"]:
+    """[TWTHR] wait of the main guest thread on the GUEST_WIDS workloads, per frame. Each line covers a
+    10 s window; frames per window come from the mean fps of the [FRAMEPCT] windows in the (trimmed) run."""
+    tid = r.get("main_hosttid")
+    lines = [x for x in r.get("twthr", []) if x["tid"] == tid] if tid is not None else []
+    if not lines or not r["framepct"]:
         return None
     fps = mean([x["fps"] for x in r["framepct"] if x["fps"]])
     if not fps:
         return None
-    per_window: dict[int, float] = {}
-    for x in lp:
-        per_window[x["window"]] = per_window.get(x["window"], 0.0) + x["taskwait_ms"]
-    return mean(list(per_window.values())) / (10.0 * fps)
+    return mean([sum(x["w"].get(k, 0.0) for k in GUEST_WIDS) for x in lines]) / (10.0 * fps)
 
 
 def run_metrics(r: dict) -> dict:

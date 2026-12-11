@@ -62,6 +62,9 @@ RE_ABFPS = re.compile(rf"\[ABFPS\] phase {NUM} x {HEX}: {NUM} world frames, {NUM
 RE_TELEM = re.compile(rf"\[TELEM\]\s+tid\s+{NUM}:\s+{NUM}% in syscalls")
 RE_SPURS_TELEM = re.compile(rf"\[SPURS-TELEM\] \"(.*?)\" part {NUM} hosttid {NUM}: work passes {NUM}%, empty passes {NUM}%, asleep {NUM}%")
 RE_SPIKE = re.compile(rf"\[SPIKE\] t={NUM} {NUM} ms -> (\S+)")
+RE_TWTHR = re.compile(rf"\[TWTHR\] host tid {NUM} \(guest tid {NUM}\): {NUM} ms waiting:(.*?)(?:\(abx|$)")
+RE_TWTHR_W = re.compile(rf"w{NUM} {NUM} ms/{NUM}")
+RE_PCORE_MAIN = re.compile(r"\[PCORE\] main guest thread \(hosttid ([0-9]+)\)")
 RE_TAG = re.compile(r"^\s*\[([A-Z0-9_+-]+)\]")
 RE_CPU = re.compile(r"\[CPU\] (.*)$")
 
@@ -87,7 +90,8 @@ def to_dict(keys: list[str], groups: tuple) -> dict:
 
 def parse_lines(lines) -> dict:
     res: dict = {"framepct": [], "framepct_run": [], "frame78": [], "rfbound": [], "gpuprof": [], "laneprof": [],
-                 "perf": [], "abfps": [], "telem": [], "spurs_telem": [], "spikes": [], "cpu": [], "tags": {}}
+                 "perf": [], "abfps": [], "telem": [], "spurs_telem": [], "spikes": [], "cpu": [], "twthr": [],
+                 "main_hosttid": None, "tags": {}}
     tags: collections.Counter = collections.Counter()
     lane_window = 0
     last_lane_w = 99
@@ -139,6 +143,16 @@ def parse_lines(lines) -> dict:
                     "busy_ms": num(g[4]), "us_per_busy": num(g[5]),
                     "cats": {c: num(p) for c, p, _ in RE_LANE_CAT.findall(g[6])},
                     "lifted_pct": num(g[7]), "taskwait_ms": num(g[8]), "getllar_k": num(g[9]), "repoll_pct": num(g[10])})
+        elif tag == "TWTHR":   # main-thread wait split by wid, one line per waiting thread per 10 s window
+            m = RE_TWTHR.search(line)
+            if m:
+                g = m.groups()
+                res["twthr"].append({"tid": int(num(g[0])), "total_ms": num(g[2]),
+                                     "w": {int(num(k)): num(ms) for k, ms, _ in RE_TWTHR_W.findall(g[3])}})
+        elif tag == "PCORE" and res["main_hosttid"] is None:
+            m = RE_PCORE_MAIN.search(line)
+            if m:
+                res["main_hosttid"] = int(m.group(1))
         elif tag == "PERF":
             m = RE_PERF.search(line)
             if m:
@@ -188,6 +202,12 @@ def trim_to_measurement(res: dict, seconds: float) -> dict:
         res["laneprof"] = [x for x in res["laneprof"] if x["window"] > last - nwin]
     if res["gpuprof"]:
         res["gpuprof"] = res["gpuprof"][-max(1, len(keep)):]
+    if res.get("twthr"):   # 10 s windows, one line per waiting thread: keep each thread's last windows
+        nwin = max(1, int(seconds // 10))
+        out = []
+        for tid in {x["tid"] for x in res["twthr"]}:
+            out += [x for x in res["twthr"] if x["tid"] == tid][-nwin:]
+        res["twthr"] = out
     res["trim"] = {"measure_seconds": seconds, "framepct_windows_dropped": dropped}
     return res
 
