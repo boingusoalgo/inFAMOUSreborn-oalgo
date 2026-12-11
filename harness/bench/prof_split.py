@@ -4,6 +4,9 @@
   python prof_split.py <game.err.log or run dir>... --map <inFamousRecomp.map> [--table main] [--top 30]
                        [--measure-seconds S] [--md out.md]
 
+The time window defaults to run.json's measure_seconds (else 120 s), as budget.py does, so boot and
+loading windows are left out.
+
 Needs a run with PS3_PROF_MAIN=1 (profile mainprof; PS3_PROF_FN_ROWS=all so every function is listed,
 otherwise the unlisted tail is shown as its own bucket). Several logs are added up, weighted by samples.
 Rows are resolved with the linker map; the map's object column tells new PPU translator code
@@ -16,7 +19,9 @@ Buckets:
   memory/atomics     vm_*, lockline, reservations (lwarx/stwcx), SPU coherence helpers
   sync/waits         job waits (taskwait), sleeps, events, mutexes, semaphores
   HLE libraries      cell*, sys_*, gcm, sce* (game-facing library code)
+  telemetry/profiler the bench's own counters and samplers (telem*, prof_*, dep_note*)
   other runtime      everything else in the exe
+  unresolved         rows whose address lands on data in the map (not a function)
   system DLLs        "dll" rows: time inside Windows DLLs called from a function (not a wait)
   unlisted           rows the runtime did not print (only without PS3_PROF_FN_ROWS=all)
 
@@ -29,6 +34,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import collections
+import json
 import os
 import re
 import sys
@@ -37,19 +43,20 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import parse_log  # noqa: E402
 
 BUCKETS = ["guest PPU2", "guest old C", "dispatch", "memory/atomics", "sync/waits", "HLE libraries",
-           "other runtime", "system DLLs", "unlisted"]
+           "telemetry/profiler", "other runtime", "system DLLs", "unresolved", "unlisted"]
+RE_TELEM = re.compile(r"telem|_prof_|^prof_|dep_note|laneprof|framepct|rfbound|gpuprof", re.I)
 RE_WAIT = re.compile(r"taskwait|task_wait|usleep|sleep|yield|event|mutex|cond|sema|lwmutex|rwlock|wait|park|spin",
                      re.I)
 RE_DISPATCH = re.compile(r"indirect_call|hle_call|dispatch|thunk|trampoline|icall|lookup_func|call_import", re.I)
 RE_MEM = re.compile(r"^vm_|lockline|reserv|lwarx|ldarx|stwcx|stdcx|spu_coh|getllar|putllc|atomic|memcpy|memset|memmove",
                     re.I)
-RE_HLE = re.compile(r"^(cell|_?sys_|gcm|sce|_cell|rsx_)", re.I)
+RE_HLE = re.compile(r"^(cell|_?sys_|gcm|sce|_cell|rsx_)|_gcm_", re.I)
 
 
 def load_map(path):
     syms = []
     base = 0x140000000
-    row = re.compile(r"^\s*[0-9a-f]{4}:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{16})\s+(.*)$")
+    row = re.compile(r"^\s*([0-9a-f]{4}):[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{16})\s+(.*)$")
     with open(path, "r", errors="replace") as f:
         for line in f:
             m = re.match(r"\s*Preferred load address is ([0-9a-fA-F]+)", line)
@@ -58,10 +65,11 @@ def load_map(path):
                 continue
             m = row.match(line)
             if m:
-                rva = int(m.group(2), 16) - base
+                rva = int(m.group(3), 16) - base
                 if 0 < rva < 0x40000000:
-                    rest = m.group(3).split()
-                    syms.append((rva, m.group(1), rest[-1] if rest else ""))
+                    rest = m.group(4).split()
+                    # section 0001 = code; a row landing on data (strings, globals) is not a real function
+                    syms.append((rva, m.group(2), rest[-1] if rest else "", m.group(1) == "0001"))
     syms.sort()
     return syms
 
@@ -71,14 +79,18 @@ def pretty(name):
     return m.group(1) if m else name
 
 
-def bucket(name: str, obj: str, dll: bool) -> str:
+def bucket(name: str, obj: str, dll: bool, code: bool = True) -> str:
     o = obj.lower()
+    if not code:
+        return "unresolved"
     if dll:
         return "sync/waits" if RE_WAIT.search(name) else "system DLLs"
     if "ppu2" in o:
         return "guest PPU2"
     if name.startswith("func_") or "ppu_recomp" in o:
         return "guest old C"
+    if RE_TELEM.search(name):
+        return "telemetry/profiler"
     if RE_WAIT.search(name):
         return "sync/waits"
     if RE_DISPATCH.search(name):
@@ -134,8 +146,9 @@ def main(argv=None) -> int:
     ap.add_argument("--map", required=True)
     ap.add_argument("--table", default="main")
     ap.add_argument("--top", type=int, default=30)
-    ap.add_argument("--measure-seconds", type=float, default=0.0,
-                    help="keep only the last S seconds of windows (default: all)")
+    ap.add_argument("--measure-seconds", type=float, default=None,
+                    help="keep only the last S seconds of windows (default: run.json's measure_seconds, "
+                         "else 120; 0 = every window incl. boot and loading)")
     ap.add_argument("--md")
     a = ap.parse_args(argv)
 
@@ -144,7 +157,7 @@ def main(argv=None) -> int:
 
     def resolve(rva):
         i = bisect.bisect_right(addrs, rva) - 1
-        return (pretty(syms[i][1]), syms[i][2]) if i >= 0 else ("%08X" % rva, "")
+        return (pretty(syms[i][1]), syms[i][2], syms[i][3]) if i >= 0 else ("%08X" % rva, "", False)
 
     btot = collections.Counter()     # bucket -> ms/frame (weighted sum)
     bpct = collections.Counter()     # bucket -> samples
@@ -156,12 +169,19 @@ def main(argv=None) -> int:
         path = log_path(p)
         wins = read_windows(path)
         tw = wins.get(a.table, [])
-        if a.measure_seconds > 0:
-            tw = tw[-max(1, int(a.measure_seconds // 10)):]
+        secs = a.measure_seconds
+        if secs is None:
+            secs = 120.0
+            rj = os.path.join(os.path.dirname(path), "run.json")
+            if os.path.exists(rj):
+                with open(rj, encoding="utf-8-sig") as f:
+                    secs = float(json.load(f).get("measure_seconds", 0) or 120.0)
+        if secs > 0:
+            tw = tw[-max(1, int(secs // 10)):]
         if not tw:
             print(f"{path}: no [PROF-FN] {a.table} rows", file=sys.stderr)
             continue
-        fm = frame_ms(path, a.measure_seconds)
+        fm = frame_ms(path, secs)
         if fm is None:
             print(f"{path}: no [FRAMEPCT] windows (PS3_TELEM=1 missing)", file=sys.stderr)
             continue
@@ -174,8 +194,8 @@ def main(argv=None) -> int:
                 share = n / main_w[i][0]
             listed = 0.0
             for rva, dll, pct in rows:
-                name, obj = resolve(rva)
-                b = bucket(name, obj, dll)
+                name, obj, code = resolve(rva)
+                b = bucket(name, obj, dll, code)
                 s = pct * n / 100.0
                 listed += pct
                 bpct[b] += s
