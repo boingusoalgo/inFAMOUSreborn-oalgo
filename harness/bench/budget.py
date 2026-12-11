@@ -14,6 +14,13 @@ Rows (milliseconds per frame unless marked):
   RSX fence wait (main thread)      [RFBOUND] fence: main thread waiting on the FIFO / render thread (RFBOUND=1)
   main-thread guest code (derived)  frame - job wait - fence wait. An estimate: job wait counts all PPU
                                     threads, so this under-reads when other threads also wait
+  w16 poll inside job wait          [TWTHR] wait of the main guest thread (host tid from "[PCORE] main guest
+                                    thread (hosttid N)") on the --guest-wids workloads (default 16: the
+                                    BatchJobList poll, func_00287058, which is main-thread game code), per
+                                    frame. Moved from job wait to game code in the two rows below. Only
+                                    spuwait/breakdown runs print [TWTHR] (LANEPROF=1); timing runs show none
+  main-thread game code incl. w16   guest code (derived) + w16 poll
+  SPU job wait, real                job wait - w16 poll
   render thread CPU / GPU           [FRAMEPCT] rcpu / gpu
   FIFO thread waiting on render     [FRAMEPCT] fifo-wait-render
   frames main-bound / RSX-bound     [RFBOUND] classes, % of frames
@@ -61,6 +68,22 @@ def mean(xs):
     return sum(xs) / len(xs) if xs else None
 
 
+GUEST_WIDS = {16}   # job-wait lanes whose time is really main-thread game code (set by --guest-wids)
+
+
+def guest_wid_ms_per_frame(r: dict) -> float | None:
+    """[TWTHR] wait of the main guest thread on the GUEST_WIDS workloads, per frame. Each line covers a
+    10 s window; frames per window come from the mean fps of the [FRAMEPCT] windows in the (trimmed) run."""
+    tid = r.get("main_hosttid")
+    lines = [x for x in r.get("twthr", []) if x["tid"] == tid] if tid is not None else []
+    if not lines or not r["framepct"]:
+        return None
+    fps = mean([x["fps"] for x in r["framepct"] if x["fps"]])
+    if not fps:
+        return None
+    return mean([sum(x["w"].get(k, 0.0) for k in GUEST_WIDS) for x in lines]) / (10.0 * fps)
+
+
 def run_metrics(r: dict) -> dict:
     """one number per row for one run"""
     w = r["framepct"]
@@ -87,6 +110,13 @@ def run_metrics(r: dict) -> dict:
             m["taskwait_ms"] = mean([x["taskwait_all_ms"] for x in rb])
     if m.get("frame_ms") is not None and m.get("taskwait_ms") is not None and m.get("fence_ms") is not None:
         m["guest_main_ms"] = max(0.0, m["frame_ms"] - m["taskwait_ms"] - m["fence_ms"])
+    gw = guest_wid_ms_per_frame(r)
+    if gw is not None:
+        m["guest_wid_ms"] = gw
+        if m.get("guest_main_ms") is not None:
+            m["game_main_ms"] = m["guest_main_ms"] + gw
+        if m.get("taskwait_ms") is not None:
+            m["taskwait_real_ms"] = max(0.0, m["taskwait_ms"] - gw)
     lanes: dict[int, list] = {}
     for x in r["laneprof"]:
         lanes.setdefault(x["w"], []).append(x["lane_ms"] / 10000.0 * 100.0)   # % of a 10 s window
@@ -104,7 +134,10 @@ ROWS = [
     ("low1_fps", "1% low (fps)", "{:.1f}"),
     ("low01_fps", "0.1% low (fps)", "{:.1f}"),
     ("guest_main_ms", "Main-thread guest code, derived (ms)", "{:.2f}"),
+    ("game_main_ms", "Main-thread game code incl. w16 poll (ms)", "{:.2f}"),
     ("taskwait_ms", "SPU job wait, all PPU threads (ms)", "{:.2f}"),
+    ("guest_wid_ms", "  of which w16 poll = game code (ms)", "{:.2f}"),
+    ("taskwait_real_ms", "SPU job wait, real (excl. w16) (ms)", "{:.2f}"),
     ("fence_ms", "RSX fence wait, main thread (ms)", "{:.2f}"),
     ("rcpu_ms", "Render thread CPU (ms)", "{:.2f}"),
     ("gpu_ms", "GPU (ms)", "{:.2f}"),
@@ -113,7 +146,7 @@ ROWS = [
     ("rsx_bound_pct", "Frames bound by RSX side (%)", "{:.0f}"),
     ("gpuprof_ms", "GPU, GPUPROF timestamps (ms)", "{:.2f}"),
 ]
-LOWER_IS_BETTER = {"frame_ms", "p99_ms", "guest_main_ms", "taskwait_ms", "fence_ms", "rcpu_ms", "gpu_ms", "fifo_wait_render_ms", "gpuprof_ms"}
+LOWER_IS_BETTER = {"frame_ms", "p99_ms", "guest_main_ms", "game_main_ms", "guest_wid_ms", "taskwait_real_ms", "taskwait_ms", "fence_ms", "rcpu_ms", "gpu_ms", "fifo_wait_render_ms", "gpuprof_ms"}
 
 
 def aggregate(runs: list[dict]) -> dict:
@@ -189,10 +222,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--label-b", default="B")
     ap.add_argument("--measure-seconds", type=float, default=None,
                     help="override the measurement length recorded in run.json")
+    ap.add_argument("--guest-wids", default="16",
+                    help="comma list of SPURS lanes whose job-wait time is main-thread game code (default 16; '' = none)")
     ap.add_argument("--md")
     ap.add_argument("--csv")
     ap.add_argument("--json")
     args = ap.parse_args(argv)
+    global GUEST_WIDS
+    GUEST_WIDS = {int(w) for w in args.guest_wids.split(",") if w.strip()}
     sides = [(args.label_a, expand(args.a))] + ([(args.label_b, expand(args.b))] if args.b else [])
     aggs = []
     notes = []
