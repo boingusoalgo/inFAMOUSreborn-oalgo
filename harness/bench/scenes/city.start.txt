@@ -1,4 +1,6 @@
-# City: walk the recorded route (bench-saves/city/route.txt, made with run_bench.ps1 -RecordRoute) there and
-# back for the whole run. God Mode, because street gangs attack Cole on the way.
+# City: walk the recorded route (bench-saves/city/route.txt, made with run_bench.ps1 -RecordRoute) once and end
+# the run when Cole is back at its end (the route is recorded out and back, so that is the barrels he starts
+# at). God Mode, because street gangs attack Cole on the way.
 env=TRAINER_GOD=1
 follow=route.txt
+stop=route-end

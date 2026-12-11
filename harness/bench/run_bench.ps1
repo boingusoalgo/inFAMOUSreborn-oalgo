@@ -392,6 +392,8 @@ function Wait-SceneReady($proc, $log, [bool]$hasPos, $info) {
 #                     during warm-up and measuring, over and over: press <mask> for <hold> polls with the
 #                     sticks at lx,ly,rx,ry, then wait <seconds> (the fight scene's attack loop)
 #   follow=route.txt  during warm-up and measuring, walk this recorded route there and back (route.ps1)
+#   stop=route-end    end the run once the follower reaches the route's end (one lap: an out-and-back
+#                     recording ends where it started); -Seconds stays the upper limit
 # Returns "" when done (or there is no start.txt), else the reason it failed.
 function Start-SceneAction($proc, $log, [string]$file, $info) {
   if (-not (Test-Path $file)) { return "" }
@@ -482,10 +484,11 @@ try {
     # harness. Its env=KEY=VALUE lines go into the game's environment (e.g. TRAINER_GOD=1).
     $startFile = if ($SaveDir -and (Test-Path (Join-Path $dir "savedata\start.txt"))) { Join-Path $dir "savedata\start.txt" } else { Join-Path $here "scenes\$Scene.start.txt" }
     # follow=<route file>: walk a recorded route (route.ps1); it is looked for in the save folder, then here.
-    $followFile = $null; $envs.Remove("TRAINER_POS_LOG")
+    $followFile = $null; $stopAtEnd = $false; $envs.Remove("TRAINER_POS_LOG")
     if ($Unattended -and -not $RecordRoute -and (Test-Path $startFile)) {
       foreach ($line in Get-Content $startFile) {
         if ($line.Trim() -match "^env=([A-Za-z0-9_]+)=(.*)$") { $envs[$Matches[1]] = $Matches[2] }
+        if ($line.Trim() -match "^stop=route-end$") { $stopAtEnd = $true }
         if ($line.Trim() -match "^follow=(.+)$") {
           $fn = $Matches[1].Trim()
           foreach ($c in @((Join-Path $dir "savedata\$fn"), (Join-Path $here "scenes\$fn"))) { if (Test-Path $c) { $followFile = $c; break } }
@@ -612,6 +615,13 @@ try {
             $cmd = Step-RouteFollower $follower $lastPos
             if ($cmd -and $cmd -ne $lastStick) { Write-Pad $envs["PAD_FILE"] $cmd; $lastStick = $cmd }
             $info.route_laps = $follower.laps
+            if ($stopAtEnd -and $follower.laps -ge 1) {
+              $el = ((Get-Date) - $tMeasure).TotalSeconds
+              if ($el -lt $Warmup + 30) { $fail = "the route ended after $([int]$el) s, too short to measure (record a longer route)"; break }
+              $info.stopped_at_end = [math]::Round($el - $Warmup, 1)
+              Write-Host ("  route: back at the end after {0:N0} s of measuring, run ends (stop=route-end)" -f ($el - $Warmup))
+              break
+            }
           }
         }
         $s = ((Get-Date) - $tMeasure).TotalSeconds
@@ -626,14 +636,14 @@ try {
     Stop-Game $proc
     $run = [ordered]@{
       scene = $Scene; label = $Label; profile = $Profile; repeat = $r
-      measure_seconds = $Seconds; warmup_seconds = $Warmup; res_scale = $ResScale; affinity = $Affinity
+      measure_seconds = $(if ($info.stopped_at_end) { $info.stopped_at_end } else { $Seconds }); warmup_seconds = $Warmup; res_scale = $ResScale; affinity = $Affinity
       started = $tStart.ToString("s"); measure_started = $tMeasure.ToString("s")
       game_exited_early = $crashed
       profile_env = $profEnv; game_env = $extraEnv; sysinfo = (Split-Path -Leaf $sysPath); save_dir = $SaveDir; save_name = $SaveName
       position_file = $(if ($envs.Contains("TRAINER_POS_FILE")) { $envs["TRAINER_POS_FILE"] } else { "" })
       unattended = [bool]$Unattended; try = $try; status = $(if ($fail) { "failed" } else { "ok" }); failure = $fail
       position_restore = $info.restore; position_restore_cm = $info.restore_cm; start_action = $info.start_action; game_foreground = $info.foreground
-      route_file = $info.route_file; route_ends_reached = $info.route_laps; action_cycles = $info.cycles
+      route_file = $info.route_file; route_ends_reached = $info.route_laps; stopped_at_route_end = [bool]$info.stopped_at_end; action_cycles = $info.cycles
       background_throttle_off = $info.throttle_off
       game_focused_pct = $(if ($samples) { [math]::Round(100.0 * $fgSamples / $samples, 1) } else { $null })
       user_active_pct = $(if ($samples) { [math]::Round(100.0 * $activeSamples / $samples, 1) } else { $null })
