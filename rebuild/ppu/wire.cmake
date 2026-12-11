@@ -81,7 +81,20 @@ set(PORT_PPU2_SUMMARIES ON CACHE BOOL "PORT_PPU2: per-callee register summaries 
 if(NOT PORT_PPU2_SUMMARIES)
     list(APPEND _p2_args --no-summaries)
 endif()
+# v250: the translated objects get the same PGO as the rest of the build (they are compiled by build.py, not by
+# CMake, so add_compile_options does not reach them). _pgo_used is set by the PORT_PGO=USE probe in CMakeLists.txt.
+if(PORT_PGO STREQUAL "GEN")
+    list(APPEND _p2_args --cflag=-fprofile-generate --cflag=-mllvm --cflag=-disable-vp=true
+                         --cflag=-mllvm --cflag=-static-func-full-module-prefix=false)
+elseif(PORT_PGO STREQUAL "USE" AND _pgo_used)
+    list(APPEND _p2_args "--cflag=-fprofile-use=${_pgo_used}" --cflag=-Wno-profile-instr-unprofiled
+                         --cflag=-Wno-profile-instr-out-of-date --cflag=-Wno-profile-instr-missing
+                         --cflag=-Wno-backend-plugin --cflag=-mllvm --cflag=-static-func-full-module-prefix=false)
+endif()
 set(_p2_deps "")
+if(PORT_PGO STREQUAL "USE" AND _pgo_used)
+    list(APPEND _p2_deps "${_pgo_used}")   # a new profile recompiles the translated objects
+endif()
 # The lean memory accessors go where the old port puts them: its own list, and only in the mode that
 # makes the runtime check at start-up that they are valid.
 if(PORT_PPU_MEMLEAN STREQUAL "ALL")

@@ -105,6 +105,9 @@ def main():
     ap.add_argument('--exact-chunks', action='store_true')
     ap.add_argument('--no-summaries', action='store_true', help='see ppu_xlate.py')
     ap.add_argument('--obj-suffix', default='.o')
+    ap.add_argument('--cflag', action='append', default=[],
+                    help='extra option for the object compiles (not the semantics bitcode), once per option; '
+                         'wire.cmake passes the PGO options of PORT_PGO=GEN/USE this way')
     a = ap.parse_args()
     cc = gnu_driver(a.cc)
     ver = check_compiler(cc, a.any_compiler)
@@ -134,7 +137,7 @@ def main():
     with ThreadPoolExecutor(a.jobs) as ex:
         def one(ll):
             use = None if ll.endswith('_table.ll') else bc_lean if '_lean_' in os.path.basename(ll) else bc
-            return compile_ll(cc, ll, use, fl, a.obj_suffix)
+            return compile_ll(cc, ll, use, fl + a.cflag, a.obj_suffix)
         list(ex.map(one, lls))
     print(f'compiled {len(lls)} files into {a.out}')
 
