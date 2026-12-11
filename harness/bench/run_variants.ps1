@@ -86,6 +86,9 @@ for ($round = 1; $round -le $Rounds; $round++) {
 }
 
 # ---- tables: every variant against the first, per scene ---------------------------------------
+# budget.py is a native command: under "Stop", Windows PowerShell 5.1 turns any stderr line into a
+# terminating error and the summary is lost, so the tables are made with "Continue"
+$ErrorActionPreference = "Continue"
 function Get-RunDirs([string]$label, [string]$scene) {
   @(Get-ChildItem -Directory -Path $Out -Filter "*_${label}_${scene}_r*" | Where-Object { Test-Path (Join-Path $_.FullName "run.parsed.json") } | ForEach-Object { $_.FullName })
 }

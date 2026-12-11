@@ -248,10 +248,14 @@ def main(argv: list[str] | None = None) -> int:
                      f"{sum(len(r['framepct']) for r in runs)} windows of 300 frames")
     rows = table(aggs)
     md = to_md(rows, notes)
-    print(md)
-    if args.md:
+    if args.md:   # file first: a console that can't print "±" must not lose the table
         with open(args.md, "w", encoding="utf-8") as f:
             f.write(md)
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError):
+        pass
+    print(md)
     if args.csv:
         with open(args.csv, "w", newline="", encoding="utf-8") as f:
             csv.writer(f).writerows(rows)
