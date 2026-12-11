@@ -82,7 +82,9 @@ def pretty(name):
 def bucket(name: str, obj: str, dll: bool, code: bool = True) -> str:
     o = obj.lower()
     if not code:
-        return "unresolved"
+        # the sampler keys some dll rows by the wait's own data (s_tw_event_gen in the task wait):
+        # those are waits, not unknown code
+        return "sync/waits" if re.match(r"[sg]_tw", name) else "unresolved"
     if dll:
         return "sync/waits" if RE_WAIT.search(name) else "system DLLs"
     if "ppu2" in o:
