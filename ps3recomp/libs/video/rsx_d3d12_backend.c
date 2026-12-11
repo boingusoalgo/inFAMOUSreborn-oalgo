@@ -2101,6 +2101,7 @@ static int init_d3d12(u32 width, u32 height)
                 sig->lpVtbl->GetBufferPointer(sig), sig->lpVtbl->GetBufferSize(sig),
                 &IID_ID3D12RootSignature, (void**)&s_d3d.vp_root_sig);
             sig->lpVtbl->Release(sig);
+            { extern void rsx_d3d12_pw_start(void); rsx_d3d12_pw_start(); }   /* v256 PSO_PREWARM */
         } else if (err) { printf("[D3D12] VP root sig: %s\n", (const char*)err->lpVtbl->GetBufferPointer(err)); err->lpVtbl->Release(err); }
 
         /* raw float4 vertex buffer + constant bank (both UPLOAD, persistently mapped) */
@@ -3633,7 +3634,7 @@ static HRESULT create_gfx_pso_raw(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, 
     if (dbt && dbt_supported()) {
         ID3D12Device2* d2 = NULL;
         if (SUCCEEDED(s_d3d.device->lpVtbl->QueryInterface(s_d3d.device, &IID_ID3D12Device2, (void**)&d2)) && d2) {
-            static u8 buf[1024]; size_t o = 0;
+            static __declspec(thread) u8 buf[1024]; size_t o = 0;   /* v256: per thread (prewarm thread) */
             D3D12_DEPTH_STENCIL_DESC1 ds; memset(&ds, 0, sizeof ds);
             ds.DepthEnable = pd->DepthStencilState.DepthEnable; ds.DepthWriteMask = pd->DepthStencilState.DepthWriteMask;
             ds.DepthFunc = pd->DepthStencilState.DepthFunc; ds.StencilEnable = pd->DepthStencilState.StencilEnable;
@@ -3684,9 +3685,12 @@ static int s_psl_on = -1;
 static int s_psl_phase = -1;   /* v235D PSO_LIB_PHASE=0/1: library lookups/stores only on that A/B phase parity */
 static volatile LONG s_psl_dirty = 0;
 static void* s_psl_blob = NULL;   /* the library keeps referencing it */
+static size_t s_psl_blob_n = 0;   /* v256: its size (the prewarm thread opens a second library on it) */
 static volatile LONG s_psl_hit = 0, s_psl_miss = 0, s_psl_store = 0, s_psl_bad = 0;
+static void pw_flush(void);   /* v256 PSO_PREWARM sidecar */
 static void psl_save(const char* why)
 {
+    pw_flush();
     if (!s_psl || !InterlockedExchange(&s_psl_dirty, 0)) return;
     const SIZE_T n = s_psl->lpVtbl->GetSerializedSize(s_psl);
     void* b = n ? malloc(n) : NULL;
@@ -3735,12 +3739,13 @@ static int psl_init(void)
         fclose(f);
     }
     if (n) {
+        s_psl_blob_n = n;
         hr = d1->lpVtbl->CreatePipelineLibrary(d1, s_psl_blob, n, &IID_ID3D12PipelineLibrary, (void**)&s_psl);
         fprintf(stderr, "[PSOLIB] v225A opened shadercache\\psolib.bin (%.1f MB): hr=0x%08lX%s%c", n / 1048576.0, (unsigned long)hr,
                 FAILED(hr) ? " (driver changed or file bad -> starting empty)" : "", 10);
     }
     if (FAILED(hr) || !s_psl) {
-        s_psl = NULL; free(s_psl_blob); s_psl_blob = NULL;
+        s_psl = NULL; free(s_psl_blob); s_psl_blob = NULL; s_psl_blob_n = 0;
         hr = d1->lpVtbl->CreatePipelineLibrary(d1, NULL, 0, &IID_ID3D12PipelineLibrary, (void**)&s_psl);
         if (FAILED(hr) || !s_psl) { fprintf(stderr, "[PSOLIB] v225A CreatePipelineLibrary failed hr=0x%08lX -> off%c", (unsigned long)hr, 10);
                                     d1->lpVtbl->Release(d1); s_psl = NULL; return 0; }
@@ -3760,7 +3765,7 @@ static unsigned long long psl_h(unsigned long long h, const void* p, size_t n)
     return h;
 }
 #define PSL_HV(h, v) do { const unsigned long long _v = (unsigned long long)(v); h = psl_h(h, &_v, sizeof _v); } while (0)
-static void psl_name(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, int dbt, WCHAR* name)
+static unsigned long long psl_name(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, int dbt, WCHAR* name)
 {
     unsigned long long h = 1469598103934665603ull;
     PSL_HV(h, 0x225A0001u); PSL_HV(h, dbt);
@@ -3794,6 +3799,7 @@ static void psl_name(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, int dbt, WCHA
     PSL_HV(h, pd->DSVFormat); PSL_HV(h, pd->SampleDesc.Count); PSL_HV(h, pd->SampleDesc.Quality);
     PSL_HV(h, pd->NodeMask); PSL_HV(h, pd->Flags);
     swprintf(name, 40, L"v225p%016llx", h);
+    return h;
 }
 /* the depth-bounds stream of create_gfx_pso_raw, for LoadPipeline */
 static void psl_dbt_stream(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, u8* buf, size_t cap, D3D12_PIPELINE_STATE_STREAM_DESC* sd)
@@ -3826,25 +3832,241 @@ static void psl_dbt_stream(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, u8* buf
     o = (o + 7) & ~(size_t)7;
     sd->SizeInBytes = o; sd->pPipelineStateSubobjectStream = buf;
 }
+/* ---- v256 PSO_PREWARM (default on; PSO_PREWARM=0 off): build last sessions' pipelines before first use ------------
+ * PSO_LIB keeps the pipelines, but on NVIDIA a library load still costs 3-21 ms per pipeline the first time a new exe
+ * (or a new driver) asks for it (2026-12-11, bench-results\psosplit/psolib-ab): the driver compiles it then. Every
+ * pipeline that goes through the library is also recorded, once, as its full description in
+ * shadercache\psoprewarm.bin (same hash as the library name). At start a below-normal thread builds every recorded
+ * pipeline through the same path (library load on its own ID3D12PipelineLibrary instance over the same file, else
+ * the same create call) and keeps it; create_gfx_pso hands out the prebuilt object on first use. A recorded pipeline
+ * the game never asks for again just costs its build on the background thread.
+ * [PREWARM] lines: records read, built (library / created), bad, time; hits. */
+#define PW_SLOTS 16384u
+#define PW_REC_VER 0x2560001u
+static volatile LONG64 s_pw_key[PW_SLOTS];                 /* written by the prewarm thread only (key published last) */
+static ID3D12PipelineState* volatile s_pw_pso[PW_SLOTS];
+static volatile LONG s_pw_raw[PW_SLOTS];                    /* built without the library: store it on first use */
+static int s_pw_on = -1;
+static volatile LONG s_pw_hit = 0, s_pw_made = 0, s_pw_lib = 0, s_pw_bad = 0, s_pw_done = 0;
+static unsigned long long s_pw_rec[PW_SLOTS];               /* hashes already in the file (render thread after start) */
+static CRITICAL_SECTION s_pw_cs; static int s_pw_cs_ok = 0;
+static u8* s_pw_out = NULL; static size_t s_pw_out_n = 0, s_pw_out_cap = 0;
+static u8* s_pw_file = NULL; static size_t s_pw_file_n = 0;
+static int pw_rec_has(unsigned long long h, int add)
+{
+    if (!h) h = 1;
+    for (unsigned i = (unsigned)(h * 0x9E3779B97F4A7C15ull >> 50) & (PW_SLOTS - 1), q = 0; q < PW_SLOTS; q++, i = (i + 1) & (PW_SLOTS - 1)) {
+        if (s_pw_rec[i] == h) return 1;
+        if (!s_pw_rec[i]) { if (add) s_pw_rec[i] = h; return 0; }
+    }
+    return 1;   /* full: behave as recorded */
+}
+static ID3D12PipelineState* pw_find(unsigned long long h, unsigned* slot)
+{
+    if (!h) h = 1;
+    for (unsigned i = (unsigned)(h * 0x9E3779B97F4A7C15ull >> 50) & (PW_SLOTS - 1), q = 0; q < PW_SLOTS; q++, i = (i + 1) & (PW_SLOTS - 1)) {
+        const unsigned long long k = (unsigned long long)s_pw_key[i];
+        if (k == h) { MemoryBarrier(); *slot = i; return s_pw_pso[i]; }
+        if (!k) return NULL;
+    }
+    return NULL;
+}
+static void pw_insert(unsigned long long h, ID3D12PipelineState* pso, int raw)
+{
+    if (!h) h = 1;
+    for (unsigned i = (unsigned)(h * 0x9E3779B97F4A7C15ull >> 50) & (PW_SLOTS - 1), q = 0; q < PW_SLOTS; q++, i = (i + 1) & (PW_SLOTS - 1)) {
+        if ((unsigned long long)s_pw_key[i] == h) { pso->lpVtbl->Release(pso); return; }
+        if (!s_pw_key[i]) { s_pw_pso[i] = pso; s_pw_raw[i] = raw; MemoryBarrier(); s_pw_key[i] = (LONG64)h; return; }
+    }
+    pso->lpVtbl->Release(pso);
+}
+static void pw_put(u8** b, size_t* n, size_t* cap, const void* d, size_t k)
+{
+    if (*n + k > *cap) { size_t c = *cap ? *cap * 2 : 65536; while (c < *n + k) c *= 2; u8* nb = (u8*)realloc(*b, c); if (!nb) return; *b = nb; *cap = c; }
+    memcpy(*b + *n, d, k); *n += k;
+}
+#define PW_U32(v) do { const u32 _u = (u32)(v); pw_put(&b, &n, &cap, &_u, 4); } while (0)
+/* one record: u32 len, u32 ver, u64 hash, u32 dbt, then the description */
+static void pw_record(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, int dbt, unsigned long long h)
+{
+    if (!s_pw_cs_ok || pd->GS.BytecodeLength || pd->HS.BytecodeLength || pd->DS.BytecodeLength || pd->StreamOutput.NumEntries) return;
+    if (pw_rec_has(h, 1)) return;
+    u8* b = NULL; size_t n = 0, cap = 0;
+    PW_U32(0); PW_U32(PW_REC_VER); pw_put(&b, &n, &cap, &h, 8); PW_U32(dbt);
+    PW_U32(pd->VS.BytecodeLength); pw_put(&b, &n, &cap, pd->VS.pShaderBytecode, pd->VS.BytecodeLength);
+    PW_U32(pd->PS.BytecodeLength); pw_put(&b, &n, &cap, pd->PS.pShaderBytecode, pd->PS.BytecodeLength);
+    pw_put(&b, &n, &cap, &pd->BlendState, sizeof pd->BlendState); PW_U32(pd->SampleMask);
+    pw_put(&b, &n, &cap, &pd->RasterizerState, sizeof pd->RasterizerState);
+    pw_put(&b, &n, &cap, &pd->DepthStencilState, sizeof pd->DepthStencilState);
+    PW_U32(pd->InputLayout.NumElements);
+    for (UINT i = 0; i < pd->InputLayout.NumElements; i++) { const D3D12_INPUT_ELEMENT_DESC* el = &pd->InputLayout.pInputElementDescs[i];
+        const size_t sl = el->SemanticName ? strlen(el->SemanticName) + 1 : 1;
+        PW_U32(sl); pw_put(&b, &n, &cap, el->SemanticName ? el->SemanticName : "", sl);
+        PW_U32(el->SemanticIndex); PW_U32(el->Format); PW_U32(el->InputSlot); PW_U32(el->AlignedByteOffset);
+        PW_U32(el->InputSlotClass); PW_U32(el->InstanceDataStepRate); }
+    PW_U32(pd->IBStripCutValue); PW_U32(pd->PrimitiveTopologyType); PW_U32(pd->NumRenderTargets);
+    for (int i = 0; i < 8; i++) PW_U32(pd->RTVFormats[i]);
+    PW_U32(pd->DSVFormat); PW_U32(pd->SampleDesc.Count); PW_U32(pd->SampleDesc.Quality); PW_U32(pd->NodeMask); PW_U32(pd->Flags);
+    if (!b) return;
+    { const u32 len = (u32)n; memcpy(b, &len, 4); }
+    EnterCriticalSection(&s_pw_cs);
+    pw_put(&s_pw_out, &s_pw_out_n, &s_pw_out_cap, b, n);
+    LeaveCriticalSection(&s_pw_cs);
+    free(b);
+}
+static void pw_flush(void)
+{
+    if (!s_pw_cs_ok) return;
+    EnterCriticalSection(&s_pw_cs);
+    u8* b = s_pw_out; const size_t n = s_pw_out_n; s_pw_out = NULL; s_pw_out_n = 0; s_pw_out_cap = 0;
+    LeaveCriticalSection(&s_pw_cs);
+    if (!b) return;
+    FILE* o = fopen("shadercache\\psoprewarm.bin", "ab");
+    if (o) { fwrite(b, 1, n, o); fclose(o); }
+    free(b);
+}
+typedef struct { const u8* p; const u8* e; int ok; } PwRd;
+static u32 pw_u32(PwRd* r) { u32 v = 0; if (r->p + 4 > r->e) { r->ok = 0; return 0; } memcpy(&v, r->p, 4); r->p += 4; return v; }
+static const void* pw_blk(PwRd* r, size_t k) { if ((size_t)(r->e - r->p) < k) { r->ok = 0; return NULL; } const void* v = r->p; r->p += k; return v; }
+/* parse one record into pd (pointers into the record); returns 0 if malformed */
+static int pw_parse(const u8* rec, size_t len, D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, D3D12_INPUT_ELEMENT_DESC* el, int maxel,
+                    unsigned long long* h, int* dbt)
+{
+    PwRd r = { rec + 4, rec + len, 1 };
+    if (pw_u32(&r) != PW_REC_VER) return 0;
+    const void* hp = pw_blk(&r, 8); if (!hp) return 0; memcpy(h, hp, 8);
+    *dbt = (int)pw_u32(&r);
+    memset(pd, 0, sizeof *pd);
+    pd->VS.BytecodeLength = pw_u32(&r); pd->VS.pShaderBytecode = pw_blk(&r, pd->VS.BytecodeLength);
+    pd->PS.BytecodeLength = pw_u32(&r); pd->PS.pShaderBytecode = pw_blk(&r, pd->PS.BytecodeLength);
+    { const void* v = pw_blk(&r, sizeof pd->BlendState); if (v) memcpy(&pd->BlendState, v, sizeof pd->BlendState); }
+    pd->SampleMask = pw_u32(&r);
+    { const void* v = pw_blk(&r, sizeof pd->RasterizerState); if (v) memcpy(&pd->RasterizerState, v, sizeof pd->RasterizerState); }
+    { const void* v = pw_blk(&r, sizeof pd->DepthStencilState); if (v) memcpy(&pd->DepthStencilState, v, sizeof pd->DepthStencilState); }
+    const u32 ne = pw_u32(&r); if (ne > (u32)maxel) return 0;
+    for (u32 i = 0; i < ne; i++) {
+        const u32 sl = pw_u32(&r); const char* sn = (const char*)pw_blk(&r, sl);
+        if (!sn || !sl || sn[sl - 1]) return 0;
+        el[i].SemanticName = sn; el[i].SemanticIndex = pw_u32(&r); el[i].Format = (DXGI_FORMAT)pw_u32(&r);
+        el[i].InputSlot = pw_u32(&r); el[i].AlignedByteOffset = pw_u32(&r);
+        el[i].InputSlotClass = (D3D12_INPUT_CLASSIFICATION)pw_u32(&r); el[i].InstanceDataStepRate = pw_u32(&r); }
+    pd->InputLayout.pInputElementDescs = ne ? el : NULL; pd->InputLayout.NumElements = ne;
+    pd->IBStripCutValue = (D3D12_INDEX_BUFFER_STRIP_CUT_VALUE)pw_u32(&r);
+    pd->PrimitiveTopologyType = (D3D12_PRIMITIVE_TOPOLOGY_TYPE)pw_u32(&r);
+    pd->NumRenderTargets = pw_u32(&r);
+    for (int i = 0; i < 8; i++) pd->RTVFormats[i] = (DXGI_FORMAT)pw_u32(&r);
+    pd->DSVFormat = (DXGI_FORMAT)pw_u32(&r); pd->SampleDesc.Count = pw_u32(&r); pd->SampleDesc.Quality = pw_u32(&r);
+    pd->NodeMask = pw_u32(&r); pd->Flags = (D3D12_PIPELINE_STATE_FLAGS)pw_u32(&r);
+    pd->pRootSignature = s_d3d.vp_root_sig;
+    return r.ok && pd->VS.pShaderBytecode && pd->PS.pShaderBytecode;
+}
+static DWORD WINAPI pw_thread(LPVOID unused)
+{
+    (void)unused;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+    ID3D12PipelineLibrary* lib = NULL; ID3D12PipelineLibrary1* lib1 = NULL;
+    if (s_psl_blob && s_psl_blob_n) {
+        ID3D12Device1* d1 = NULL;
+        if (SUCCEEDED(s_d3d.device->lpVtbl->QueryInterface(s_d3d.device, &IID_ID3D12Device1, (void**)&d1)) && d1) {
+            if (FAILED(d1->lpVtbl->CreatePipelineLibrary(d1, s_psl_blob, s_psl_blob_n, &IID_ID3D12PipelineLibrary, (void**)&lib))) lib = NULL;
+            d1->lpVtbl->Release(d1);
+        }
+        if (lib && FAILED(lib->lpVtbl->QueryInterface(lib, &IID_ID3D12PipelineLibrary1, (void**)&lib1))) lib1 = NULL;
+    }
+    long nrec = 0;
+    for (size_t o = 0; o + 4 <= s_pw_file_n; ) {
+        u32 len; memcpy(&len, s_pw_file + o, 4);
+        if (len < 16 || o + len > s_pw_file_n) break;
+        nrec++;
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd; D3D12_INPUT_ELEMENT_DESC el[32]; unsigned long long h = 0; int dbt = 0;
+        if (!pw_parse(s_pw_file + o, len, &pd, el, 32, &h, &dbt)) { InterlockedIncrement(&s_pw_bad); o += len; continue; }
+        o += len;
+        unsigned slot;
+        if (pw_find(h, &slot)) continue;
+        const int use_dbt = dbt && dbt_supported();
+        WCHAR name[40];
+        if (psl_name(&pd, use_dbt, name) != h) { InterlockedIncrement(&s_pw_bad); continue; }   /* recorded by another build/format */
+        ID3D12PipelineState* pso = NULL; HRESULT hr = E_FAIL; int raw = 0;
+        if (lib) {
+            if (use_dbt) { if (lib1) { u8 buf[1024]; D3D12_PIPELINE_STATE_STREAM_DESC sd; psl_dbt_stream(&pd, buf, sizeof buf, &sd);
+                                       hr = lib1->lpVtbl->LoadPipeline(lib1, name, &sd, &IID_ID3D12PipelineState, (void**)&pso); } }
+            else hr = lib->lpVtbl->LoadGraphicsPipeline(lib, name, &pd, &IID_ID3D12PipelineState, (void**)&pso);
+        }
+        if (FAILED(hr) || !pso) { pso = NULL; hr = create_gfx_pso_raw(&pd, dbt, &pso); raw = 1; }
+        if (SUCCEEDED(hr) && pso) { pw_insert(h, pso, raw); InterlockedIncrement(&s_pw_made); if (!raw) InterlockedIncrement(&s_pw_lib); }
+        else InterlockedIncrement(&s_pw_bad);
+    }
+    if (lib1) lib1->lpVtbl->Release(lib1);
+    if (lib) lib->lpVtbl->Release(lib);
+    QueryPerformanceCounter(&t1);
+    s_pw_done = 1;
+    fprintf(stderr, "[PREWARM] v256 done: %ld records, built %ld (%ld from the library, %ld created), %ld bad, %.0f ms, %ld hits so far%c",
+            nrec, (long)s_pw_made, (long)s_pw_lib, (long)(s_pw_made - s_pw_lib), (long)s_pw_bad,
+            (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart, (long)s_pw_hit, 10);
+    return 0;
+}
+/* called once the vp root signature exists */
+static void pw_start(void)
+{
+    if (s_pw_on >= 0) return;
+    const char* e = getenv("PSO_PREWARM");
+    s_pw_on = 0;
+    if (!s_d3d.vp_root_sig || !psl_init()) return;   /* needs PSO_LIB (the recording rides on its key) */
+    InitializeCriticalSection(&s_pw_cs); s_pw_cs_ok = 1;
+    FILE* fi = fopen("shadercache\\psoprewarm.bin", "rb");
+    if (fi) {
+        fseek(fi, 0, SEEK_END); long sz = ftell(fi); fseek(fi, 0, SEEK_SET);
+        if (sz > 0 && (s_pw_file = (u8*)malloc((size_t)sz)) != NULL && fread(s_pw_file, 1, (size_t)sz, fi) == (size_t)sz) s_pw_file_n = (size_t)sz;
+        fclose(fi);
+    }
+    long nrec = 0;
+    for (size_t o = 0; o + 16 <= s_pw_file_n; ) {
+        u32 len, ver; memcpy(&len, s_pw_file + o, 4); memcpy(&ver, s_pw_file + o + 4, 4);
+        if (len < 16 || o + len > s_pw_file_n) { s_pw_file_n = o; break; }   /* torn tail: ignore (rewritten next time) */
+        unsigned long long h; memcpy(&h, s_pw_file + o + 8, 8);
+        if (ver == PW_REC_VER) { pw_rec_has(h, 1); nrec++; }
+        o += len;
+    }
+    s_pw_on = !(e && *e == '0');
+    fprintf(stderr, "[PREWARM] v256 %s: %ld recorded pipelines in shadercache\\psoprewarm.bin (%.1f MB)%c",
+            s_pw_on ? "ON" : "off (PSO_PREWARM=0; still recording)", nrec, s_pw_file_n / 1048576.0, 10);
+    if (!s_pw_on || !nrec) return;
+    dbt_supported();   /* initialise its static on this thread */
+    HANDLE th = CreateThread(NULL, 0, pw_thread, NULL, 0, NULL);
+    if (th) CloseHandle(th); else s_pw_on = 0;
+}
 static HRESULT create_gfx_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, int dbt, ID3D12PipelineState** out)
 {
     extern volatile int g_ab_phase;
     if (!psl_init() || pd->pRootSignature != s_d3d.vp_root_sig ||
         (s_psl_phase >= 0 && (g_ab_phase & 1) != s_psl_phase)) return create_gfx_pso_raw(pd, dbt, out);
     const int use_dbt = dbt && dbt_supported();
-    WCHAR name[40]; psl_name(pd, use_dbt, name);
+    WCHAR name[40]; const unsigned long long _pwh = psl_name(pd, use_dbt, name);
     HRESULT hr = E_FAIL;
+    if (s_pw_on > 0) {   /* v256: prebuilt by the prewarm thread */
+        unsigned slot; ID3D12PipelineState* pw = pw_find(_pwh, &slot);
+        if (pw) {
+            pw->lpVtbl->AddRef(pw); *out = pw;
+            const long nh = InterlockedIncrement(&s_pw_hit);
+            if (s_pw_raw[slot] && InterlockedExchange(&s_pw_raw[slot], 0) &&
+                SUCCEEDED(s_psl->lpVtbl->StorePipeline(s_psl, name, pw))) { InterlockedIncrement(&s_psl_store); InterlockedExchange(&s_psl_dirty, 1); }
+            if (nh <= 4 || (nh % 256) == 0) fprintf(stderr, "[PREWARM] %ld hits (prewarm %s)%c", nh, s_pw_done ? "done" : "running", 10);
+            return S_OK;
+        }
+    }
     if (use_dbt) {
         if (s_psl1) { static u8 buf[1024]; D3D12_PIPELINE_STATE_STREAM_DESC sd; psl_dbt_stream(pd, buf, sizeof buf, &sd);
                       hr = s_psl1->lpVtbl->LoadPipeline(s_psl1, name, &sd, &IID_ID3D12PipelineState, (void**)out); }
     } else hr = s_psl->lpVtbl->LoadGraphicsPipeline(s_psl, name, pd, &IID_ID3D12PipelineState, (void**)out);
-    if (SUCCEEDED(hr) && *out) { InterlockedIncrement(&s_psl_hit); return hr; }
+    if (SUCCEEDED(hr) && *out) { InterlockedIncrement(&s_psl_hit); pw_record(pd, dbt, _pwh); return hr; }
     if (hr != E_INVALIDARG) InterlockedIncrement(&s_psl_bad);   /* E_INVALIDARG = not in the library (or desc mismatch) */
     *out = NULL;
     hr = create_gfx_pso_raw(pd, dbt, out);
     InterlockedIncrement(&s_psl_miss);
     if (SUCCEEDED(hr) && *out && SUCCEEDED(s_psl->lpVtbl->StorePipeline(s_psl, name, *out))) {
         InterlockedIncrement(&s_psl_store); InterlockedExchange(&s_psl_dirty, 1); }
+    if (SUCCEEDED(hr) && *out) pw_record(pd, dbt, _pwh);
     { static int n = 0; if (n < 4 || ((s_psl_hit + s_psl_miss) % 256) == 0) { n++;
         fprintf(stderr, "[PSOLIB] hits %ld, misses %ld, stored %ld, other load errors %ld (last hr 0x%08lX)%c",
                 (long)s_psl_hit, (long)s_psl_miss, (long)s_psl_store, (long)s_psl_bad, (unsigned long)hr, 10); } }
@@ -16400,6 +16622,9 @@ static void d3d12_dred_report(void)
     dred->lpVtbl->Release(dred);
     fflush(stdout);
 }
+
+/* v256: entry for the device setup (pw_start is defined after it) */
+void rsx_d3d12_pw_start(void) { pw_start(); }
 
 #else /* !_WIN32 */
 
