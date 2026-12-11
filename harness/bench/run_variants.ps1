@@ -29,6 +29,7 @@ param(
   [string]$Name = "",
   [string]$Out = "",
   [int]$Screenshots = 0,
+  [switch]$NoWarmLaunch,   # skip the unmeasured first launch of each variant (see below)
   [string]$Python = "python"
 )
 $ErrorActionPreference = "Stop"
@@ -63,6 +64,28 @@ $progress = Join-Path $Out "progress.log"
 function Note([string]$s) { $line = "{0} {1}" -f (Get-Date -Format "HH:mm:ss"), $s; Write-Host $line; Add-Content -Path $progress -Value $line -Encoding UTF8 }
 Note ("{0} rounds, scenes {1}, profile {2}" -f $Rounds, ($Scenes -join ","), $Profile)
 foreach ($v in $vars) { Note ("variant {0}: exe {1}; settings {2}" -f $v.label, $(if ($v.exe) { $v.exe } else { "(launch.txt)" }), $(if ($v.env) { $v.env } else { "(none)" })) }
+
+# ---- one unmeasured launch per variant before round 1 ------------------------------------------
+# The first launch of an exe the GPU driver has not seen compiles its pipelines (NVIDIA DXCache), even
+# with PSO_LIB=1: 3-21 ms per pipeline, ~50-100 pso spikes in the first city run (2026-12-11,
+# bench-results\psolib-ab-20261211). That handicaps a freshly built variant in round 1, so every
+# variant first runs city for 30 s into <Out>\warmup; those runs are not in the tables.
+if (-not $NoWarmLaunch) {
+  $wOut = Join-Path $Out "warmup"
+  New-Item -ItemType Directory -Force -Path $wOut | Out-Null
+  foreach ($v in $vars) {
+    $a = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $here "run_bench_all.ps1"),
+           "-Label", $v.label, "-Repeat", "1", "-Profile", $Profile, "-Install", $Install, "-Out", $wOut, "-Python", $Python,
+           "-Scenes", "city", "-SceneSeconds", "city=30")
+    if ($v.exe) { $a += @("-Exe", $v.exe) }
+    if ($v.env) { $a += @("-GameEnv", $v.env) }
+    Note ("warm-up launch (not measured): {0}" -f $v.label)
+    $ErrorActionPreference = "Continue"
+    & powershell.exe @a *> (Join-Path $wOut ("console_warmup_{0}.log" -f $v.label))
+    $ErrorActionPreference = "Stop"
+    Note ("  exit {0}" -f $LASTEXITCODE)
+  }
+}
 
 $n = 0
 for ($round = 1; $round -le $Rounds; $round++) {
