@@ -152,14 +152,35 @@ def main(argv=None) -> int:
                     help="keep only the last S seconds of windows (default: run.json's measure_seconds, "
                          "else 120; 0 = every window incl. boot and loading)")
     ap.add_argument("--md")
+    ap.add_argument("--pdb", metavar="EXE",
+                    help="name rows with the PDB of this exe (llvm-symbolizer) instead of the map's nearest public "
+                         "symbol; needs a build with debug info. The map still gives the object (PPU2 vs old C)")
     a = ap.parse_args(argv)
 
     syms = load_map(a.map)
     addrs = [s[0] for s in syms]
 
-    def resolve(rva):
+    def map_resolve(rva):
         i = bisect.bisect_right(addrs, rva) - 1
         return (pretty(syms[i][1]), syms[i][2], syms[i][3]) if i >= 0 else ("%08X" % rva, "", False)
+
+    pdbnames: dict = {}
+    if a.pdb:
+        import pdbsym
+        want = set()
+        for p in a.logs:
+            for n, rows in read_windows(log_path(p)).get(a.table, []):
+                want.update(rva for rva, _dll, _pct in rows)
+        pdbnames = pdbsym.resolve(a.pdb, want)
+
+    def resolve(rva):
+        name, obj, code = map_resolve(rva)
+        pn = pdbnames.get(rva)
+        if pn and pn[0] not in ("??", ""):
+            if pretty(pn[0]) != name:
+                obj = os.path.splitext(os.path.basename(pn[1].split(":")[0]))[0] + ".obj"
+            return (pretty(pn[0]), obj, True)
+        return (name, obj, code)
 
     btot = collections.Counter()     # bucket -> ms/frame (weighted sum)
     bpct = collections.Counter()     # bucket -> samples

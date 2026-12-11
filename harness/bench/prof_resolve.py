@@ -44,12 +44,30 @@ def main():
     ap.add_argument("table", nargs="?", default="main")
     ap.add_argument("--top", type=int, default=40)
     ap.add_argument("--skip-windows", type=int, default=0)
+    ap.add_argument("--pdb", metavar="EXE", help="name rows with the PDB of this exe (llvm-symbolizer) instead of "
+                    "the map's nearest public symbol (statics and folded code get their real names)")
+    ap.add_argument("--rip", action="store_true", help="with --pdb: also list the [PROF] rip rows by innermost "
+                    "(inlined) function and source line")
     a = ap.parse_args()
 
     syms = load_map(a.map)
     addrs = [s[0] for s in syms]
 
+    pdbnames = {}
+    if a.pdb:
+        import pdbsym
+        want = set()
+        with open(a.log, "r", errors="replace") as f:
+            for line in f:
+                m = re.match(r"^\[PROF-FN\] (\S+)\s+[\d.]+% fn ([0-9A-F]{8})", line)
+                if m and m.group(1) == a.table:
+                    want.add(int(m.group(2), 16))
+        pdbnames = pdbsym.resolve(a.pdb, want)
+
     def name_of(rva):
+        pn = pdbnames.get(rva)
+        if pn and pn[0] not in ("??", ""):
+            return pretty(pn[0])
         i = bisect.bisect_right(addrs, rva) - 1
         if i < 0:
             return "%08X" % rva
@@ -96,6 +114,34 @@ def main():
         cov += n
         print("%6.2f%%  %s%s" % (100.0 * n / samples, name, "  [in system DLLs]" if dll else ""))
     print("listed rows: %.1f%% of the samples" % (100.0 * cov / samples))
+    if a.pdb and a.rip:
+        rip_rows(a)
+
+
+def rip_rows(a):
+    """[PROF] <table> <pct>% rip <rva> rows (top RIPs per window), summed and named by innermost inlined function
+    and line. The rows cover only each window's top RIPs, so this is a pointer to hot lines, not a full split."""
+    import pdbsym
+    rr = re.compile(r"^\[PROF\] (\S+)\s+([\d.]+)% rip ([0-9A-F]{8})")
+    acc = collections.Counter()
+    with open(a.log, "r", errors="replace") as f:
+        for line in f:
+            m = rr.match(line)
+            if m and m.group(1) == a.table:
+                acc[int(m.group(3), 16)] += float(m.group(2))
+    names = pdbsym.resolve_inlined(a.pdb, acc.keys())
+    by_line = collections.Counter(); by_fn = collections.Counter()
+    for rva, p in acc.items():
+        fn, fl, outer = names.get(rva, ("??", "?", "??"))
+        by_line[(pretty(fn), fl, pretty(outer))] += p
+        by_fn[(pretty(fn), pretty(outer))] += p
+    tot = sum(acc.values()) or 1.0
+    print("\nrip rows by innermost function (share of the listed rip rows):")
+    for (fn, outer), p in by_fn.most_common(a.top):
+        print("%6.2f%%  %s%s" % (100.0 * p / tot, fn, "" if fn == outer else "  (inlined in %s)" % outer))
+    print("\nrip rows by source line:")
+    for (fn, fl, outer), p in by_line.most_common(a.top):
+        print("%6.2f%%  %s  %s" % (100.0 * p / tot, fl, fn))
 
 
 if __name__ == "__main__":
