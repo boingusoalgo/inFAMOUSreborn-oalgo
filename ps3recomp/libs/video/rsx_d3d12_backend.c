@@ -6244,15 +6244,31 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
             MEMORY_BASIC_INFORMATION _mbi;
             const u8* _p0 = vm_base + off; const u8* _p1 = vm_base + (_end - 1);
             int _okm = 0;
+            /* v252 MIPQ_CACHE (default on; =0 old): VirtualQuery walks the page tables of the whole region it
+             * reports, ~0.7 us per MB -- 120-370 us per call on the game's 128-256 MB committed guest heaps, so a
+             * frame uploading 100-450 textures spent 11-110 ms here ([SPIKE] texsplit "pre"). Guest memory is only
+             * ever committed while the game runs (vm.h releases it at teardown), so a range once seen committed
+             * stays committed: remember the last committed regions and skip the queries when the chain lies in one.
+             * Measured 2026-12-11 (2 interleaved rounds): texture spikes 2.2/min -> 0, 1% low city +8.5%, fight +3.7%. */
+            static int _mqc = -1;
+            if (_mqc < 0) { const char* e = getenv("MIPQ_CACHE"); _mqc = !(e && *e == '0');
+                            fprintf(stderr, "[TEX] v252 MIPQ_CACHE %s (committed-region cache for the mip-chain check)%c", _mqc ? "ON" : "off", 10); }
+            static __declspec(thread) const u8* _mq_lo[8]; static __declspec(thread) const u8* _mq_hi[8];
+            static __declspec(thread) unsigned _mq_n;
+            if (_mqc) for (unsigned _q = 0; _q < 8; _q++) if (_mq_lo[_q] && _mq_lo[_q] <= _p0 && _p1 < _mq_hi[_q]) { _okm = 1; break; }
+            if (!_okm) {
             if (VirtualQuery(_p1, &_mbi, sizeof _mbi) && _mbi.State == MEM_COMMIT &&
                 (const u8*)_mbi.BaseAddress <= _p0) _okm = 1;
             else if (VirtualQuery(_p0, &_mbi, sizeof _mbi) && _mbi.State == MEM_COMMIT &&
                      (const u8*)_mbi.BaseAddress + _mbi.RegionSize > _p1) _okm = 1;
+            if (_okm && _mqc) { const unsigned _q = (_mq_n++) & 7u;
+                _mq_lo[_q] = (const u8*)_mbi.BaseAddress; _mq_hi[_q] = (const u8*)_mbi.BaseAddress + _mbi.RegionSize; }
             if (!_okm) {   /* spans regions: check both ends committed */
                 MEMORY_BASIC_INFORMATION _m2;
                 _okm = VirtualQuery(_p0, &_mbi, sizeof _mbi) && _mbi.State == MEM_COMMIT &&
                        VirtualQuery(_p1, &_m2, sizeof _m2) && _m2.State == MEM_COMMIT &&
                        (((const u8*)_m2.BaseAddress) - ((const u8*)_mbi.BaseAddress + _mbi.RegionSize)) == 0;
+            }
             }
             if (!_okm) { _nlev = 1; static int _n = 0; if ((_n < 4 && _n++ < 4)) fprintf(stderr, "[TEX] v146 mip chain of 0x%X not readable -> 1 level%c", off, 10); }
         }
