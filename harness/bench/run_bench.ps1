@@ -496,9 +496,6 @@ try {
         }
       }
     }
-    # stop=route-end decides the length: without an explicit -Seconds the cap is 180 s, so a slow lap
-    # (the 963 m city route takes ~100-125 s) is not cut before Cole is back at the end
-    if ($stopAtEnd -and -not $PSBoundParameters.ContainsKey("Seconds") -and $Seconds -lt 180) { $Seconds = 180 }
     if ($followFile -or $RecordRoute) { $envs["TRAINER_POS_LOG"] = "6" }
     $quoted = (@($exe) + $args_ | ForEach-Object { '"' + $_ + '"' }) -join " "
     Write-Host ""
