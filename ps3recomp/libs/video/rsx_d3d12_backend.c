@@ -431,6 +431,7 @@ typedef struct {
     int cvalid, crel;       /* mask computed / VS indexes constants relatively (copy all) */
     u8* ucode; u32 ucode_n; /* v258: copy of the program (CPU position evaluation for the ultrawide HUD) */
     struct rsx_vp_pos_slice* sl; int sl_state;   /* v258: its position path (0 not built, 1 usable, -1 not modelled) */
+    u16 uw_w3; u8 uw_mix;   /* v258: display-buffer draws it placed in the world (perspective) in a row / it also draws HUD */
 } VPVSEntry;
 /* 2026-10-04: 16 -> 256. inFamous in-world uses far more than 16 VPs; eviction
  * memmoves every slot down, which invalidates EVERY FP PSO keyed on a shifted
@@ -7381,13 +7382,27 @@ static void uw_record_classify(D3D12DrawRecord* dr, const rsx_state* st, int ind
             if (ve->sl && rsx_vp_pos_slice_build(ve->ucode, ve->ucode_n, ve->sl)) ve->sl_state = 1;
         }
         if (sig) {
-            if (ve->sl_state == 1) fprintf(stderr, "[UWSIG] vs=%d hash=0x%08X: position path %u of %u instructions, inputs 0x%X%s%c", dr->vs_idx, ve->hash,
-                                           ve->sl->n, ve->ucode_n / 16u, ve->sl->in_mask, ve->sl->crel ? ", relative constants" : "", 10);
-            else fprintf(stderr, "[UWSIG] vs=%d hash=0x%08X: position path not modelled (%u instructions) -> raw position rules%c", dr->vs_idx, ve->hash, ve->ucode_n / 16u, 10);
+            if (ve->sl_state == 1 && ve->sl->ok == 1)
+                fprintf(stderr, "[UWSIG] vs=%d hash=0x%08X: position path %u of %u instructions, inputs 0x%X%s%c", dr->vs_idx, ve->hash,
+                        ve->sl->n, ve->ucode_n / 16u, ve->sl->in_mask, ve->sl->crel ? ", relative constants" : "", 10);
+            else if (ve->sl_state == 1)
+                fprintf(stderr, "[UWSIG] vs=%d hash=0x%08X: interpreter (%s), %u instructions, inputs 0x%X%s%c", dr->vs_idx, ve->hash,
+                        ve->sl->why == 1 ? "flow control" : ve->sl->why == 2 ? "condition-code test" : ve->sl->why == 3 ? "unmodelled op" : "long path",
+                        ve->ucode_n / 16u, ve->sl->in_mask, ve->sl->crel ? ", relative constants" : "", 10);
+            else fprintf(stderr, "[UWSIG] vs=%d hash=0x%08X: position not modelled (why %d, %u instructions) -> raw position rules%c", dr->vs_idx, ve->hash,
+                         ve->sl ? ve->sl->why : -1, ve->ucode_n / 16u, 10);
         }
     }
     const struct rsx_vp_pos_slice* sl = (ve && ve->sl_state == 1) ? ve->sl : NULL;
-    const u32 ns = count < 8u ? count : 8u;
+    /* A program that has only ever placed its display-buffer draws in the world (effects, sparks) is not re-run for
+     * every draw: 15 frames of 16 take that answer, the 16th checks again (a HUD use would show up there). */
+    if (ve && ve->uw_w3 >= 16u && !ve->uw_mix && (s_frame_no & 15u)) {
+        dr->uw_stamp = s_frame_no; dr->uw_cls = 3; dr->uw_cx = 0;
+        s_n++; s_t += perf_now() - t0;
+        return;
+    }
+    const u32 nsmax = (sl && sl->ok == 2) ? 4u : 8u;   /* the interpreter runs the whole program: fewer vertices */
+    const u32 ns = count < nsmax ? count : nsmax;
     const u32 amask = (sl ? sl->in_mask : 0u) | 1u;
     float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f, za = 0.0f;                     /* raw attribute 0 */
     float nx0 = 1e30f, nx1 = -1e30f, ny0 = 1e30f, ny1 = -1e30f, w0 = 1e30f, w1 = -1e30f;   /* through the program */
@@ -7417,8 +7432,8 @@ static void uw_record_classify(D3D12DrawRecord* dr, const rsx_state* st, int ind
     const float gw = (float)s_d3d.width, gh = (float)s_d3d.height;
     int cls = 1; float u = -1.0f;   /* u: centre x as a fraction of the viewport, < 0 unknown */
     if (ok) {
-        if (nx0 <= -0.9f && nx1 >= 0.9f && ny0 <= -0.9f && ny1 >= 0.9f) cls = 2;
-        else if (fabsf(w0 - 1.0f) > 0.01f || fabsf(w1 - 1.0f) > 0.01f) cls = 3;
+        if (fabsf(w0 - 1.0f) > 0.01f || fabsf(w1 - 1.0f) > 0.01f) cls = 3;
+        else if (nx0 <= -0.9f && nx1 >= 0.9f && ny0 <= -0.9f && ny1 >= 0.9f) cls = 2;
         else {
             const float a0 = nx0 < -1.0f ? -1.0f : nx0 > 1.0f ? 1.0f : nx0, a1 = nx1 > 1.0f ? 1.0f : nx1 < -1.0f ? -1.0f : nx1;
             u = ((a0 + a1) * 0.5f + 1.0f) * 0.5f;
@@ -7434,6 +7449,7 @@ static void uw_record_classify(D3D12DrawRecord* dr, const rsx_state* st, int ind
     } else cls = 0;
     dr->uw_stamp = s_frame_no; dr->uw_cls = (u8)cls;
     dr->uw_cx = (u >= 0.0f) ? (u16)(1u + (u32)((u > 1.0f ? 1.0f : u) * 65534.0f + 0.5f)) : 0;
+    if (ve && ok) { if (cls == 3) { if (ve->uw_w3 < 0xFFFFu) ve->uw_w3++; } else ve->uw_mix = 1; }
     s_n++; s_t += perf_now() - t0;
     if (s_frame_no / 600u != s_rep) { s_rep = s_frame_no / 600u;
         fprintf(stderr, "[UWHUD] placement: %.0f display-buffer draws/frame, %.1f us/frame on the FIFO thread, %llu over the cap%c",
@@ -7449,7 +7465,7 @@ static void uw_record_classify(D3D12DrawRecord* dr, const rsx_state* st, int ind
             fprintf(stderr, "[UWSIG] f%u %s fp=0x%X vs=%d n=%u first=%u blend=%d tex0=0x%X %ux%u vp=(%u,%u %ux%u) raw x %.4g..%.4g y %.4g..%.4g |z| %.4g "
                     "%s x %.3f..%.3f y %.3f..%.3f w %.4g..%.4g -> %s cx=%.3f%c",
                     s_frame_no, indexed ? "idx" : "arr", dr->fp_addr, dr->vs_idx, count, first, dr->blend, dr->tex[0].raw, dr->tex[0].w, dr->tex[0].h,
-                    dr->vp_x, dr->vp_y, dr->vp_w, dr->vp_h, x0, x1, y0, y1, za, ok ? "ndc(vp)" : "ndc(none)", nx0, nx1, ny0, ny1, w0, w1,
+                    dr->vp_x, dr->vp_y, dr->vp_w, dr->vp_h, x0, x1, y0, y1, za, !ok ? "ndc(none)" : sl->ok == 2 ? "ndc(interp)" : "ndc(slice)", nx0, nx1, ny0, ny1, w0, w1,
                     cls == 2 ? "WIDE (covers screen)" : cls == 3 ? "WIDE (world)" : cls == 1 ? "HUD" : "unknown", u, 10); }
     }
 }

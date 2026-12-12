@@ -689,10 +689,12 @@ static int rsx_vp_decompile_impl(
 }
 
 /* ---- CPU evaluation of the position output (v258 ultrawide HUD placement) ----
- * rsx_vp_pos_slice_build() finds the instructions of a branch-free program that feed o[0] (HPOS) by a backward
- * liveness pass; rsx_vp_pos_slice_eval() runs just those on one vertex, mirroring the HLSL the decompiler emits
- * (vec unit first, then the scalar unit; ARL + relative constant indexing included). Programs whose position path
- * has flow control, condition-code tests or vertex texture reads are refused: the caller falls back. */
+ * rsx_vp_pos_slice_build() looks at a program once. For a branch-free program whose position path has no
+ * condition-code test it finds the instructions that feed o[0] (HPOS) by a backward liveness pass (mode 1): only
+ * those run per vertex. Anything else (flow control, CC tests on the position path, a long path) runs whole through
+ * an interpreter with the program counter, call stack and condition codes (mode 2). rsx_vp_pos_slice_eval() runs one
+ * vertex; both modes mirror the HLSL the decompiler emits statement by statement (vec unit, CC update, then the
+ * scalar unit, then the branch; ARL + relative constant indexing; predicated writes). TXL reads return 0. */
 static float vpe_mul1(float a, float b) { return (a == 0.0f || b == 0.0f) ? 0.0f : a * b; }
 typedef struct { u32 d0, d1, d2, d3; } VpeIns;
 static VpeIns vpe_rd(const u8* p) { VpeIns w = { rd_le(p), rd_le(p + 4), rd_le(p + 8), rd_le(p + 12) }; return w; }
@@ -709,6 +711,7 @@ static int vpe_vec_reads(u32 op)
     case 0x03: return 5;
     case 0x04: return 7;
     case 0x11: case 0x15: return 0;
+    case 0x19: return 0;   /* TXL: modelled as zero */
     default: return -1;
     }
 }
@@ -722,38 +725,50 @@ int rsx_vp_pos_slice_build(const u8* ucode, u32 max_bytes, rsx_vp_pos_slice* sl)
     if (!sl) return 0;
     memset(sl, 0, sizeof *sl);
     if (!ucode) return 0;
-    int n = 0;
+    int n = 0, flow = 0;
+    u32 all_in = 0; int all_rel = 0;
     {
         u32 off = 0; int ended = 0;
         while (off + 16 <= max_bytes && n < RSX_VP_MAX_INSTR) {
             const VpeIns w = vpe_rd(ucode + off);
             off += 16; n++;
-            if (vp_is_flow((w.d1 >> 27) & 0x1F)) return 0;
+            if (vp_is_flow((w.d1 >> 27) & 0x1F)) flow = 1;
+            {   /* inputs any instruction may read (for the interpreter mode) */
+                const u32 src[3] = { VPE_SRC0(w), VPE_SRC1(w), VPE_SRC2(w) };
+                for (int k = 0; k < 3; k++) {
+                    if ((src[k] & 3) == 2) all_in |= 1u << ((w.d1 >> 8) & 0xF);
+                    if ((src[k] & 3) == 3 && ((w.d3 >> 1) & 1)) all_rel = 1;
+                }
+            }
             if (w.d3 & 1u) { ended = 1; break; }
         }
-        if (!ended) return 0;
+        if (!ended) { sl->why = 5; return 0; }
     }
+    sl->n_instr = (u32)n;
     static u8 fl[RSX_VP_MAX_INSTR];
     u8 needR[32]; memset(needR, 0, sizeof needR);
     u8 needO = 0xF, needA[2] = { 0, 0 };
+    int why = flow ? 1 : 0;
     memset(fl, 0, (size_t)n);
-    for (int i = n - 1; i >= 0; i--) {
+    for (int i = n - 1; i >= 0 && !why; i--) {
         const VpeIns w = vpe_rd(ucode + (size_t)i * 16);
         const u32 vec_op = (w.d1 >> 22) & 0x1F, sca_op = (w.d1 >> 27) & 0x1F;
-        const u32 input_src = (w.d1 >> 8) & 0xF, const_src = (w.d1 >> 12) & 0x3FF;
+        const u32 input_src = (w.d1 >> 8) & 0xF;
         const int index_const = (w.d3 >> 1) & 1, vec_result = (w.d0 >> 30) & 1;
         const int cond_test = ((w.d0 >> 13) & 1) && ((w.d0 >> 10) & 7) != 7;
         const u32 addr_sel = (w.d0 >> 24) & 1, addr_swz = w.d0 & 3;
         const u32 dst_tmp = (w.d0 >> 15) & 0x3F, dst_out = (w.d3 >> 2) & 0x1F, sca_dst_tmp = (w.d3 >> 7) & 0x3F;
+        const int out0 = dst_out != 0x1F && (dst_out & 15) == 0;
         const u8 vm = (u8)((((w.d3 >> 16) & 1) << 0) | (((w.d3 >> 15) & 1) << 1) | (((w.d3 >> 14) & 1) << 2) | (((w.d3 >> 13) & 1) << 3));
         const u8 sm = (u8)((((w.d3 >> 20) & 1) << 0) | (((w.d3 >> 19) & 1) << 1) | (((w.d3 >> 18) & 1) << 2) | (((w.d3 >> 17) & 1) << 3));
         const u32 src[3] = { VPE_SRC0(w), VPE_SRC1(w), VPE_SRC2(w) };
         int reads = 0, live_s = 0, live_v = 0;
         /* scalar unit (runs after the vec unit, so it is visited first going backwards) */
         if (sm && sca_op) {
-            const int wo = !vec_result && dst_out == 0, wt = sca_dst_tmp != 0x3F;
+            const int wo = !vec_result && out0, wt = sca_dst_tmp != 0x3F;
             if ((wo && (sm & needO)) || (wt && (sm & needR[sca_dst_tmp & 31]))) {
-                if (cond_test || !vpe_sca_ok(sca_op)) return 0;
+                if (cond_test) { why = 2; break; }
+                if (!vpe_sca_ok(sca_op)) { why = 3; break; }
                 live_s = 1;
                 if (wo) needO &= (u8)~sm;
                 if (wt) needR[sca_dst_tmp & 31] &= (u8)~sm;
@@ -762,12 +777,13 @@ int rsx_vp_pos_slice_build(const u8* ucode, u32 max_bytes, rsx_vp_pos_slice* sl)
         }
         if (vm && vec_op) {
             if (vec_op == 0x0D) {   /* ARL */
-                if (vm & needA[addr_sel]) { if (cond_test) return 0; live_v = 1; needA[addr_sel] &= (u8)~vm; reads |= 1; }
+                if (vm & needA[addr_sel]) { live_v = 1; needA[addr_sel] &= (u8)~vm; reads |= 1; }
             } else {
-                const int wo = vec_result && dst_out == 0, wt = dst_tmp != 0x3F;
+                const int wo = vec_result && out0, wt = dst_tmp != 0x3F;
                 if ((wo && (vm & needO)) || (wt && (vm & needR[dst_tmp & 31]))) {
                     const int rd = vpe_vec_reads(vec_op);
-                    if (cond_test || rd < 0) return 0;
+                    if (cond_test) { why = 2; break; }
+                    if (rd < 0) { why = 3; break; }
                     live_v = 1;
                     if (wo) needO &= (u8)~vm;
                     if (wt) needR[dst_tmp & 31] &= (u8)~vm;
@@ -785,28 +801,38 @@ int rsx_vp_pos_slice_build(const u8* ucode, u32 max_bytes, rsx_vp_pos_slice* sl)
             case 2: sl->in_mask |= 1u << (input_src & 15); break;
             case 3:
                 if (index_const) { sl->crel = 1; needA[addr_sel] |= (u8)(1u << addr_swz); }
-                else sl->cuse[(const_src & 511) >> 5] |= 1u << (const_src & 31);
                 break;
             default: needR[(sc >> 2) & 31] |= comps; break;
             }
         }
     }
-    u32 m = 0;
-    for (int i = 0; i < n; i++) if (fl[i]) m++;
-    if (!m || m > RSX_VP_SLICE_MAX) return 0;
-    sl->n = 0;
-    for (int i = 0; i < n; i++) if (fl[i]) { sl->ins[sl->n] = (u16)i; sl->fl[sl->n] = fl[i]; sl->n++; }
-    sl->ok = 1;
-    return 1;
+    if (!why) {
+        u32 m = 0;
+        for (int i = 0; i < n; i++) if (fl[i]) m++;
+        if (!m) why = 6;
+        else if (m > RSX_VP_SLICE_MAX) why = 4;
+        else {
+            sl->n = 0;
+            for (int i = 0; i < n; i++) if (fl[i]) { sl->ins[sl->n] = (u16)i; sl->fl[sl->n] = fl[i]; sl->n++; }
+            sl->ok = 1;
+            return 1;
+        }
+    }
+    sl->why = why;
+    if (why == 6) return 0;                    /* nothing writes the position */
+    sl->ok = 2; sl->n = 0;                     /* whole program through the interpreter */
+    sl->in_mask = all_in; sl->crel = (u32)all_rel;
+    return 2;
 }
+typedef struct { float r[32][4]; float o0[4]; float cc[2][4]; int ar[2][4]; } VpeState;
 static void vpe_src(u32 src, int is_abs, const float (*v)[4], u32 input_src, const float (*c)[4], u32 cidx,
-                    const float (*r)[4], float out[4])
+                    const VpeState* S, float out[4])
 {
     const float* base;
     switch (src & 3) {
     case 2:  base = v[input_src & 15]; break;
     case 3:  base = c[cidx & 511]; break;
-    default: base = r[(src >> 2) & 31]; break;
+    default: base = S->r[(src >> 2) & 31]; break;
     }
     const u32 sw[4] = { (src >> 14) & 3, (src >> 12) & 3, (src >> 10) & 3, (src >> 8) & 3 };
     const int neg = (src >> 16) & 1;
@@ -816,29 +842,46 @@ static void vpe_src(u32 src, int is_abs, const float (*v)[4], u32 input_src, con
         out[i] = neg ? -x : x;
     }
 }
-int rsx_vp_pos_slice_eval(const u8* ucode, const rsx_vp_pos_slice* sl, const float (*c)[4], const float (*v)[4], float hpos[4])
+static int vpe_cmp(float x, u32 cond)
 {
-    if (!ucode || !sl || !sl->ok || !c || !v || !hpos) return -1;
-    float r[32][4], o0[4] = { 0, 0, 0, 1 };
-    int ar[2][4] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
-    memset(r, 0, sizeof r);
-    for (u32 q = 0; q < sl->n; q++) {
-        const VpeIns w = vpe_rd(ucode + (size_t)sl->ins[q] * 16);
-        const u32 vec_op = (w.d1 >> 22) & 0x1F, sca_op = (w.d1 >> 27) & 0x1F;
-        const u32 input_src = (w.d1 >> 8) & 0xF;
-        u32 cidx = (w.d1 >> 12) & 0x3FF;
-        if ((w.d3 >> 1) & 1) cidx = (u32)((int)cidx + ar[(w.d0 >> 24) & 1][w.d0 & 3]);
-        const int sat = (w.d0 >> 26) & 1, vec_result = (w.d0 >> 30) & 1;
-        const u32 dst_tmp = (w.d0 >> 15) & 0x3F, dst_out = (w.d3 >> 2) & 0x1F, sca_dst_tmp = (w.d3 >> 7) & 0x3F;
-        const int vm[4] = { (w.d3 >> 16) & 1, (w.d3 >> 15) & 1, (w.d3 >> 14) & 1, (w.d3 >> 13) & 1 };
-        const int sm[4] = { (w.d3 >> 20) & 1, (w.d3 >> 19) & 1, (w.d3 >> 18) & 1, (w.d3 >> 17) & 1 };
-        float A[4], B[4], C[4], R[4];
-        int i;
-        if (sl->fl[q] & 1) {
-            const int rd = vec_op == 0x0D ? 1 : vpe_vec_reads(vec_op);
-            if (rd & 1) vpe_src(VPE_SRC0(w), (w.d0 >> 21) & 1, v, input_src, c, cidx, (const float (*)[4])r, A);
-            if (rd & 2) vpe_src(VPE_SRC1(w), (w.d0 >> 22) & 1, v, input_src, c, cidx, (const float (*)[4])r, B);
-            if (rd & 4) vpe_src(VPE_SRC2(w), (w.d0 >> 23) & 1, v, input_src, c, cidx, (const float (*)[4])r, C);
+    switch (cond) {
+    case 1: return x < 0.0f;  case 2: return x == 0.0f; case 3: return x <= 0.0f;
+    case 4: return x > 0.0f;  case 5: return x != 0.0f; case 6: return x >= 0.0f;
+    default: return 0;
+    }
+}
+/* dst.mask = R.mask, predicated per component by the instruction's condition-code test (emit_store_cc) */
+static void vpe_store(float* dst, const float* R, const int* mask, const VpeIns* w, const VpeState* S)
+{
+    const u32 cond = (w->d0 >> 10) & 7;
+    if (!(((w->d0 >> 13) & 1) && cond != 7)) { for (int i = 0; i < 4; i++) if (mask[i]) dst[i] = R[i]; return; }
+    if (cond == 0) return;
+    const float* cc = S->cc[(w->d0 >> 25) & 1];
+    const u32 sw[4] = { (w->d0 >> 8) & 3, (w->d0 >> 6) & 3, (w->d0 >> 4) & 3, (w->d0 >> 2) & 3 };
+    for (int i = 0; i < 4; i++) if (mask[i] && vpe_cmp(cc[sw[i]], cond)) dst[i] = R[i];
+}
+/* one instruction's ALU work; do_vec / do_sca select the units */
+static void vpe_exec(const VpeIns* wp, int do_vec, int do_sca, const float (*c)[4], const float (*v)[4], VpeState* S)
+{
+    const VpeIns w = *wp;
+    const u32 vec_op = (w.d1 >> 22) & 0x1F, sca_op = (w.d1 >> 27) & 0x1F;
+    const u32 input_src = (w.d1 >> 8) & 0xF;
+    const u32 cbase = (w.d1 >> 12) & 0x3FF;
+    const int rel = (w.d3 >> 1) & 1;
+    const int sat = (w.d0 >> 26) & 1, vec_result = (w.d0 >> 30) & 1;
+    const u32 dst_tmp = (w.d0 >> 15) & 0x3F, dst_out = (w.d3 >> 2) & 0x1F, sca_dst_tmp = (w.d3 >> 7) & 0x3F;
+    const int out0 = dst_out != 0x1F && (dst_out & 15) == 0;
+    const int vm[4] = { (w.d3 >> 16) & 1, (w.d3 >> 15) & 1, (w.d3 >> 14) & 1, (w.d3 >> 13) & 1 };
+    const int sm[4] = { (w.d3 >> 20) & 1, (w.d3 >> 19) & 1, (w.d3 >> 18) & 1, (w.d3 >> 17) & 1 };
+    float A[4] = { 0, 0, 0, 0 }, B[4] = { 0, 0, 0, 0 }, C[4] = { 0, 0, 0, 0 }, R[4];
+    int i;
+    if (do_vec && (vm[0] | vm[1] | vm[2] | vm[3]) && vec_op) {
+        const int rd = vpe_vec_reads(vec_op);
+        const u32 cidx = rel ? (u32)((int)cbase + S->ar[(w.d0 >> 24) & 1][w.d0 & 3]) : cbase;
+        if (rd >= 0) {
+            if (rd & 1) vpe_src(VPE_SRC0(w), (w.d0 >> 21) & 1, v, input_src, c, cidx, S, A);
+            if (rd & 2) vpe_src(VPE_SRC1(w), (w.d0 >> 22) & 1, v, input_src, c, cidx, S, B);
+            if (rd & 4) vpe_src(VPE_SRC2(w), (w.d0 >> 23) & 1, v, input_src, c, cidx, S, C);
             switch (vec_op) {
             case 0x01: memcpy(R, A, sizeof R); break;
             case 0x02: for (i = 0; i < 4; i++) R[i] = vpe_mul1(A[i], B[i]); break;
@@ -852,51 +895,82 @@ int rsx_vp_pos_slice_eval(const u8* ucode, const rsx_vp_pos_slice* sl, const flo
             case 0x0A: for (i = 0; i < 4; i++) R[i] = A[i] > B[i] ? A[i] : B[i]; break;
             case 0x0B: for (i = 0; i < 4; i++) R[i] = (float)(A[i] < B[i]); break;
             case 0x0C: for (i = 0; i < 4; i++) R[i] = (float)(A[i] >= B[i]); break;
-            case 0x0D: for (i = 0; i < 4; i++) if (vm[i]) ar[(w.d0 >> 24) & 1][i] = (int)floorf(A[i]); break;
             case 0x0E: for (i = 0; i < 4; i++) R[i] = A[i] - floorf(A[i]); break;
             case 0x0F: for (i = 0; i < 4; i++) R[i] = floorf(A[i]); break;
             case 0x10: for (i = 0; i < 4; i++) R[i] = (float)(A[i] == B[i]); break;
-            case 0x11: for (i = 0; i < 4; i++) R[i] = 0.0f; break;
             case 0x12: for (i = 0; i < 4; i++) R[i] = (float)(A[i] > B[i]); break;
             case 0x13: for (i = 0; i < 4; i++) R[i] = (float)(A[i] <= B[i]); break;
             case 0x14: for (i = 0; i < 4; i++) R[i] = (float)(A[i] != B[i]); break;
             case 0x15: for (i = 0; i < 4; i++) R[i] = 1.0f; break;
             case 0x16: for (i = 0; i < 4; i++) R[i] = (float)((A[i] > 0) - (A[i] < 0)); break;
-            default: return -1;
+            default:   for (i = 0; i < 4; i++) R[i] = 0.0f; break;   /* SFL, TXL */
             }
-            if (vec_op != 0x0D) {
+            if (vec_op == 0x0D) {   /* ARL: not predicated, no CC update */
+                for (i = 0; i < 4; i++) if (vm[i]) S->ar[(w.d0 >> 24) & 1][i] = (int)floorf(A[i]);
+            } else {
                 if (sat) for (i = 0; i < 4; i++) R[i] = R[i] < 0 ? 0 : R[i] > 1 ? 1 : R[i];
-                for (i = 0; i < 4; i++) if (vm[i]) {
-                    if (vec_result && dst_out == 0) o0[i] = R[i];
-                    if (dst_tmp != 0x3F) r[dst_tmp & 31][i] = R[i];
-                }
-            }
-        }
-        if (sl->fl[q] & 2) {
-            float s = 0.0f; int vec = 0;
-            vpe_src(VPE_SRC2(w), (w.d0 >> 23) & 1, v, input_src, c, cidx, (const float (*)[4])r, C);
-            switch (sca_op) {
-            case 0x01: memcpy(R, C, sizeof R); vec = 1; break;
-            case 0x02: s = 1.0f / C[0]; break;
-            case 0x03: s = 1.0f / C[0]; if (s < 5.42101e-20f) s = 5.42101e-20f; if (s > 1.884467e19f) s = 1.884467e19f; break;
-            case 0x04: s = 1.0f / sqrtf(fmaxf(fabsf(C[0]), 1e-10f)); break;
-            case 0x05: case 0x0E: s = exp2f(C[0]); break;
-            case 0x06: case 0x0D: s = log2f(fmaxf(fabsf(C[0]), 1e-10f)); break;
-            case 0x0F: s = sinf(C[0]); break;
-            case 0x10: s = cosf(C[0]); break;
-            case 0x07: R[0] = 1.0f; R[1] = fmaxf(C[0], 0.0f);
-                       R[2] = C[0] > 0.0f ? exp2f(fminf(fmaxf(C[3], -127.996f), 127.996f) * log2f(fmaxf(C[1], 1e-10f))) : 0.0f;
-                       R[3] = 1.0f; vec = 1; break;
-            default: return -1;
-            }
-            if (!vec) R[0] = R[1] = R[2] = R[3] = s;
-            if (sat) for (i = 0; i < 4; i++) R[i] = R[i] < 0 ? 0 : R[i] > 1 ? 1 : R[i];
-            for (i = 0; i < 4; i++) if (sm[i]) {
-                if (!vec_result && dst_out == 0) o0[i] = R[i];
-                if (sca_dst_tmp != 0x3F) r[sca_dst_tmp & 31][i] = R[i];
+                if (vec_result && out0) vpe_store(S->o0, R, vm, &w, S);
+                if (dst_tmp != 0x3F) vpe_store(S->r[dst_tmp & 31], R, vm, &w, S);
+                if (((w.d0 >> 14) & 1) && ((w.d0 >> 29) & 1)) vpe_store(S->cc[(w.d0 >> 25) & 1], R, vm, &w, S);
             }
         }
     }
-    memcpy(hpos, o0, sizeof o0);
+    if (do_sca && (sm[0] | sm[1] | sm[2] | sm[3]) && vpe_sca_ok(sca_op)) {
+        const u32 cidx = rel ? (u32)((int)cbase + S->ar[(w.d0 >> 24) & 1][w.d0 & 3]) : cbase;
+        float s = 0.0f; int vec = 0;
+        vpe_src(VPE_SRC2(w), (w.d0 >> 23) & 1, v, input_src, c, cidx, S, C);
+        switch (sca_op) {
+        case 0x01: memcpy(R, C, sizeof R); vec = 1; break;
+        case 0x02: s = 1.0f / C[0]; break;
+        case 0x03: s = 1.0f / C[0]; if (s < 5.42101e-20f) s = 5.42101e-20f; if (s > 1.884467e19f) s = 1.884467e19f; break;
+        case 0x04: s = 1.0f / sqrtf(fmaxf(fabsf(C[0]), 1e-10f)); break;
+        case 0x05: case 0x0E: s = exp2f(C[0]); break;
+        case 0x06: case 0x0D: s = log2f(fmaxf(fabsf(C[0]), 1e-10f)); break;
+        case 0x0F: s = sinf(C[0]); break;
+        case 0x10: s = cosf(C[0]); break;
+        default:   R[0] = 1.0f; R[1] = fmaxf(C[0], 0.0f);   /* 0x07 LIT */
+                   R[2] = C[0] > 0.0f ? exp2f(fminf(fmaxf(C[3], -127.996f), 127.996f) * log2f(fmaxf(C[1], 1e-10f))) : 0.0f;
+                   R[3] = 1.0f; vec = 1; break;
+        }
+        if (!vec) R[0] = R[1] = R[2] = R[3] = s;
+        if (sat) for (i = 0; i < 4; i++) R[i] = R[i] < 0 ? 0 : R[i] > 1 ? 1 : R[i];
+        if (!vec_result && out0) vpe_store(S->o0, R, sm, &w, S);
+        if (sca_dst_tmp != 0x3F) vpe_store(S->r[sca_dst_tmp & 31], R, sm, &w, S);
+    }
+}
+int rsx_vp_pos_slice_eval(const u8* ucode, const rsx_vp_pos_slice* sl, const float (*c)[4], const float (*v)[4], float hpos[4])
+{
+    if (!ucode || !sl || !sl->ok || !c || !v || !hpos) return -1;
+    VpeState S;
+    memset(&S, 0, sizeof S);
+    S.o0[3] = 1.0f;
+    if (sl->ok == 1) {
+        for (u32 q = 0; q < sl->n; q++) {
+            const VpeIns w = vpe_rd(ucode + (size_t)sl->ins[q] * 16);
+            vpe_exec(&w, sl->fl[q] & 1, sl->fl[q] & 2, c, v, &S);
+        }
+    } else {
+        /* the decompiler's block state machine, run directly: sequential, with BRA/BRI/CAL/CLI/RET */
+        const int n = (int)sl->n_instr;
+        int pc = 0, cs[8], csp = 0, steps = 0;
+        while (pc >= 0 && pc < n) {
+            if (++steps > 4096) return -1;
+            const VpeIns w = vpe_rd(ucode + (size_t)pc * 16);
+            const u32 sca_op = (w.d1 >> 27) & 0x1F;
+            const int next = pc + 1;
+            vpe_exec(&w, 1, 1, c, v, &S);
+            if (!vp_is_flow(sca_op)) { pc = next; continue; }
+            const u32 cond = (w.d0 >> 10) & 7;
+            const int take = cond == 7 ? 1 : cond == 0 ? 0 : vpe_cmp(S.cc[(w.d0 >> 25) & 1][(w.d0 >> 8) & 3], cond);
+            const int tgt = (int)vp_branch_target(w.d0, w.d2, w.d3);
+            if (sca_op == 0x09 || sca_op == 0x08) pc = take ? tgt : next;                                  /* BRI, BRA */
+            else if (sca_op == 0x0A || sca_op == 0x0B) {                                                   /* CAL, CLI */
+                if (take) { cs[csp] = next; csp = csp + 1 < 7 ? csp + 1 : 7; pc = tgt; } else pc = next;
+            } else if (sca_op == 0x0C) {                                                                   /* RET */
+                if (take) { if (csp > 0) { csp--; pc = cs[csp]; } else pc = -1; } else pc = next;
+            } else pc = next;                                                                              /* BRB / CLB: not modelled */
+        }
+    }
+    memcpy(hpos, S.o0, sizeof S.o0);
     return 0;
 }
