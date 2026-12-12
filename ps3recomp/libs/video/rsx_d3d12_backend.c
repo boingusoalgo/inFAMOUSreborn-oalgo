@@ -433,6 +433,9 @@ typedef struct {
     u8* ucode; u32 ucode_n; /* v258: copy of the program (CPU position evaluation for the ultrawide HUD) */
     struct rsx_vp_pos_slice* sl; int sl_state;   /* v258: its position path (0 not built, 1 usable, -1 not modelled) */
     u16 uw_w3; u8 uw_mix;   /* v258: display-buffer draws it placed in the world (perspective) in a row / it also draws HUD */
+    /* Screen Edges, row-of-nodes programs (uw_record_classify): this frame's HUD pieces of the program (union box, widest
+     * piece, count) and the anchor they gave last frame (0 = none: each piece alone) */
+    u32 uw_row_fr; float uw_row_x0, uw_row_x1, uw_row_y0, uw_row_y1, uw_row_maxw; u16 uw_row_n; u8 uw_row_an;
 } VPVSEntry;
 /* 2026-10-04: 16 -> 256. inFamous in-world uses far more than 16 VPs; eviction
  * memmoves every slot down, which invalidates EVERY FP PSO keyed on a shifted
@@ -7446,7 +7449,7 @@ static void uw_record_classify(D3D12DrawRecord* dr, const rsx_state* st, int ind
     }
     const float gw = (float)s_d3d.width, gh = (float)s_d3d.height;
     int cls = 1; float u = -1.0f;   /* u: centre x as a fraction of the viewport, < 0 unknown */
-    u8 an = 0;                      /* Screen Edges anchor (1 left, 2 centre, 3 right) */
+    u8 an = 0; int row = 0;         /* Screen Edges anchor (1 left, 2 centre, 3 right); row: taken from its program's row */
     if (ok) {
         if (fabsf(w0 - 1.0f) > 0.01f || fabsf(w1 - 1.0f) > 0.01f) cls = 3;
         else if (nx0 <= -0.9f && nx1 >= 0.9f && ny0 <= -0.9f && ny1 >= 0.9f) cls = 2;
@@ -7467,6 +7470,26 @@ static void uw_record_classify(D3D12DrawRecord* dr, const rsx_state* st, int ind
                 float fx0 = (a0 + 1.0f) * 0.5f, fx1 = (a1 + 1.0f) * 0.5f;
                 if (dr->vp_w) { fx0 = ((float)dr->vp_x + fx0 * (float)dr->vp_w) / gw; fx1 = ((float)dr->vp_x + fx1 * (float)dr->vp_w) / gw; }
                 an = uw_cl_anchor(fx0, fx1);
+                /* The energy bar is a ROW of small node quads drawn by a program of its own (three textures per node,
+                 * seen at 12 / 34 / 41 / 61 % of the width): alone, the nodes past 40 % would leave the ring. When all
+                 * the HUD pieces a program drew last frame are small (<= 10 % wide), lie in one thin band (<= 15 % of
+                 * the height) and the row starts within 12 % of a screen edge, the whole row goes with that edge. */
+                if (ve) {
+                    const float b0 = ny0 < -1.0f ? -1.0f : ny0 > 1.0f ? 1.0f : ny0, b1 = ny1 > 1.0f ? 1.0f : ny1 < -1.0f ? -1.0f : ny1;
+                    if (ve->uw_row_fr != s_frame_no) {
+                        const float ml = ve->uw_row_x0, mr = 1.0f - ve->uw_row_x1;
+                        const u8 ra = ve->uw_row_n ? uw_cl_anchor(ve->uw_row_x0, ve->uw_row_x1) : 2;
+                        ve->uw_row_an = (ve->uw_row_n >= 2u && ve->uw_row_maxw <= 0.1f && ve->uw_row_y1 - ve->uw_row_y0 <= 0.3f &&
+                                         ra != 2 && (ml < mr ? ml : mr) < 0.12f) ? ra : 0;
+                        ve->uw_row_fr = s_frame_no; ve->uw_row_n = 0; ve->uw_row_maxw = 0.0f;
+                        ve->uw_row_x0 = ve->uw_row_y0 = 1e30f; ve->uw_row_x1 = ve->uw_row_y1 = -1e30f;
+                    }
+                    if (fx0 < ve->uw_row_x0) ve->uw_row_x0 = fx0; if (fx1 > ve->uw_row_x1) ve->uw_row_x1 = fx1;
+                    if (b0 < ve->uw_row_y0) ve->uw_row_y0 = b0; if (b1 > ve->uw_row_y1) ve->uw_row_y1 = b1;   /* ndc: 0.3 = 15 % */
+                    if (fx1 - fx0 > ve->uw_row_maxw) ve->uw_row_maxw = fx1 - fx0;
+                    if (ve->uw_row_n < 0xFFFFu) ve->uw_row_n++;
+                    if (ve->uw_row_an) { if (an != ve->uw_row_an) row = 1; an = ve->uw_row_an; }
+                }
                 dr->uw_an = an;
             }
         }
@@ -7491,7 +7514,7 @@ static void uw_record_classify(D3D12DrawRecord* dr, const rsx_state* st, int ind
         static u32 seen[4096]; static int nseen = 0;
         const u32 zone = u < 0.0f ? 3u : u < 0.4f ? 0u : u > 0.6f ? 2u : 1u;
         const u32 key = (count * 40503u) ^ (dr->tex[0].raw << 7) ^ ((u32)dr->vs_idx << 20) ^
-                        ((u32)(cls + 4 * ok + 8 * indexed) << 27) ^ (zone << 13) ^ ((u32)an << 15);
+                        ((u32)(cls + 4 * ok + 8 * indexed) << 27) ^ (zone << 13) ^ ((u32)(an + 4 * row) << 15);
         int found = 0; for (int i = 0; i < nseen; i++) if (seen[i] == key) { found = 1; break; }
         if (!found && nseen < 4096) { seen[nseen++] = key;
             fprintf(stderr, "[UWSIG] f%u %s fp=0x%X vs=%d n=%u first=%u blend=%d tex0=0x%X %ux%u vp=(%u,%u %ux%u) raw x %.4g..%.4g y %.4g..%.4g |z| %.4g "
@@ -7499,7 +7522,7 @@ static void uw_record_classify(D3D12DrawRecord* dr, const rsx_state* st, int ind
                     s_frame_no, indexed ? "idx" : "arr", dr->fp_addr, dr->vs_idx, count, first, dr->blend, dr->tex[0].raw, dr->tex[0].w, dr->tex[0].h,
                     dr->vp_x, dr->vp_y, dr->vp_w, dr->vp_h, x0, x1, y0, y1, za, !ok ? "ndc(none)" : sl->ok == 2 ? "ndc(interp)" : "ndc(slice)", nx0, nx1, ny0, ny1, w0, w1,
                     cls == 2 ? "WIDE (covers screen / full-width strip)" : cls == 3 ? "WIDE (world)" : cls == 4 ? "LEFT EDGE" : cls == 5 ? "RIGHT EDGE" : cls == 1 ? "HUD" : "unknown", u,
-                    an == 1 ? " LEFT" : an == 2 ? " CENTRE" : an == 3 ? " RIGHT" : "", 10); }
+                    row ? (an == 1 ? " LEFT (row)" : " RIGHT (row)") : an == 1 ? " LEFT" : an == 2 ? " CENTRE" : an == 3 ? " RIGHT" : "", 10); }
     }
 }
 /* Replay side: the viewport of a display-buffer draw on an output wider than 16:9. */
