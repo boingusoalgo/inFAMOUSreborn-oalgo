@@ -34,6 +34,26 @@ typedef struct rsx_vp_input_analysis {
  * is zero and input_mask is 0xFFFF when an unsupported opcode/control-flow
  * construct makes the result unsafe to narrow.  Returns the instruction
  * count, or -1 for invalid/non-terminated input. */
+/* v258: run the position (o[0], clip space) computation of a program on the CPU for one vertex.
+ * build looks at the program once and returns the mode: 1 = slice (branch-free position path: only the instructions
+ * feeding o[0] run), 2 = interpreter (flow control / condition-code tests: the whole program runs), 0 = unusable
+ * (no end marker, or nothing writes the position). why: 0 slice, 1 flow control, 2 CC test on the position path,
+ * 3 unmodelled op, 4 path longer than RSX_VP_SLICE_MAX, 5 no end marker, 6 no position write.
+ * eval: c = the 512 constants, v = the 16 inputs (only those in in_mask are read); returns 0 on success. */
+#define RSX_VP_SLICE_MAX 96
+typedef struct rsx_vp_pos_slice {
+    int ok;                      /* 0 unusable, 1 slice, 2 interpreter */
+    int why;
+    u32 n_instr;                 /* instructions in the program */
+    u32 n;                       /* slice: live instructions */
+    u32 in_mask;                 /* inputs read (slice: by the position path; interpreter: by anything) */
+    u32 crel;                    /* reads constants through an address register */
+    u16 ins[RSX_VP_SLICE_MAX];   /* slice: instruction numbers, in program order */
+    u8  fl[RSX_VP_SLICE_MAX];    /* slice: bit0 = vec unit live, bit1 = scalar unit live */
+} rsx_vp_pos_slice;
+int rsx_vp_pos_slice_build(const u8* ucode, u32 max_bytes, rsx_vp_pos_slice* sl);
+int rsx_vp_pos_slice_eval(const u8* ucode, const rsx_vp_pos_slice* sl, const float (*c)[4], const float (*v)[4], float hpos[4]);
+
 int rsx_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
                           rsx_vp_input_analysis* analysis);
 

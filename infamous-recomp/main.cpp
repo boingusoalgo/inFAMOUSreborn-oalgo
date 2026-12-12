@@ -34,6 +34,7 @@
 #include <sys/mman.h>
 #endif
 #include "ppu_recomp.h"
+#include "infamous_ultrawide.h"   /* v258 */
 
 /* The Win32 names -- Sleep, GetTickCount64, CreateThread, InterlockedIncrement,
  * VirtualAlloc, the scalar typedefs -- from one place. On Windows this is a
@@ -576,7 +577,7 @@ static void load_settings_ini(void)
     FILE* f = fopen("settings.ini", "r");
     if (!f) return;
     static const char* keys[] = { "FULLSCREEN", "PRESENT_VSYNC", "UI_FPS_CAP", "KBM_GLYPHS", "PAD_MOUSE_SPEED",
-                                  "RES_SCALE", "SHADOWS", "TEX_ANISO", "TEX_MIPS",
+                                  "RES_SCALE", "RESOLUTION", "UW_HUD", "SHADOWS", "TEX_ANISO", "TEX_MIPS",
                                   "FRAME_GEN", "PS3_LANG" };   /* v243K menu rows (were silently dropped). An old
                                   * UPSCALER / FSR_FG line (upscaling builds) is ignored: frame generation stays off until
                                   * it is picked again; the menu drops those lines the next time it saves. */
@@ -1012,6 +1013,7 @@ int main(int argc, char** argv)
     printf("[boot] VFS root: %s\n", ppu_vfs_root);
 
     ppu_recomp_register();   /* lifted function table -> address map */
+    uwcam::install();        /* v258 hor+ camera on ultrawide outputs (infamous_ultrawide.h) */
     ps3_load_prx_modules();  /* this game's lifted system PRX, if it has any */
     ppu_hle_init();          /* firmware import NID -> HLE handlers */
     ppu_sysprx_register();   /* boot-critical CRT */

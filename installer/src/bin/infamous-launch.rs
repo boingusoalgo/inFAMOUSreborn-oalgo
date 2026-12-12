@@ -230,11 +230,26 @@ const DISPLAY: &[Row] = &[
         fallback: 0,
     },
     Row {
-        key: "RES_SCALE",
+        key: "RESOLUTION",
         label: "Resolution",
-        hint: "Internal rendering resolution.",
-        vals: &["1", "1.5", "2", "2.5", "3"],
-        names: &["720p", "1080p", "1440p", "1800p", "2160p (4K)"],
+        hint: "Rendering resolution. Ultrawide sizes show a wider view; the HUD stays 16:9 in the middle.",
+        vals: &[
+            "1280x720", "1920x1080", "2560x1440", "3200x1800", "3840x2160", "2560x1080", "3440x1440",
+            "3840x1600", "5120x2160", "5120x1440", "native",
+        ],
+        names: &[
+            "1280x720 (16:9)", "1920x1080 (16:9)", "2560x1440 (16:9)", "3200x1800 (16:9)", "3840x2160 (4K)",
+            "2560x1080 (21:9)", "3440x1440 (21:9)", "3840x1600 (21:9)", "5120x2160 (21:9)", "5120x1440 (32:9)",
+            "Native (monitor)",
+        ],
+        fallback: 4,
+    },
+    Row {
+        key: "UW_HUD",
+        label: "HUD Layout",
+        hint: "Ultrawide only: HUD in the middle 16:9, moved to the screen edges at its own size, or stretched.",
+        vals: &["1", "2", "0"],
+        names: &["Centered 16:9", "Screen Edges", "Stretched"],
         fallback: 0,
     },
     Row {
@@ -376,7 +391,8 @@ const INI_ORDER: &[&str] = &[
     "UI_FPS_CAP",
     "KBM_GLYPHS",
     "PAD_MOUSE_SPEED",
-    "RES_SCALE",
+    "RESOLUTION",
+    "UW_HUD",
     "SHADOWS",
     "TEX_ANISO",
     "TEX_MIPS",
@@ -564,10 +580,32 @@ impl State {
     }
 
     fn default_index(&self, r: &Row) -> usize {
-        self.launch
-            .env_value(r.key)
-            .and_then(|v| r.find(&v))
-            .unwrap_or(r.fallback)
+        if let Some(k) = self.launch.env_value(r.key).and_then(|v| r.find(&v)) {
+            return k;
+        }
+        if r.key == "RESOLUTION" {
+            // Older installs set RES_SCALE (settings.ini or the launch config): map it to the 16:9 sizes.
+            let rs = self
+                .ini
+                .get("RES_SCALE")
+                .cloned()
+                .or_else(|| self.launch.env_value("RES_SCALE"))
+                .and_then(|v| v.trim().parse::<f64>().ok());
+            if let Some(f) = rs {
+                return if f >= 2.99 {
+                    4
+                } else if f >= 2.49 {
+                    3
+                } else if f >= 1.99 {
+                    2
+                } else if f >= 1.49 {
+                    1
+                } else {
+                    0
+                };
+            }
+        }
+        r.fallback
     }
 
     fn sync_rows(&mut self) {

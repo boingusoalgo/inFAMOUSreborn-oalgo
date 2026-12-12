@@ -153,8 +153,8 @@ if (Test-Path $settingsSaved) {
   Write-Warning "Put back settings.ini from an interrupted benchmark run."
 }
 if (Test-Path $settings) { $settingsBackup = Get-Content $settings -Raw; Copy-Item $settings $settingsSaved -Force }
-$benchKeys = [ordered]@{ PRESENT_VSYNC = "0"; UI_FPS_CAP = "0"; FRAME_GEN = "off"; RES_SCALE = $ResScale
-               FSR_FG = "0"; UPSCALER = "off" }   # the last two: builds from before frame generation only (comparisons)
+$benchKeys = [ordered]@{ PRESENT_VSYNC = "0"; UI_FPS_CAP = "0"; FRAME_GEN = "off"; RES_SCALE = $ResScale; RESOLUTION = ""
+               FSR_FG = "0"; UPSCALER = "off" }   # RESOLUTION (v258 menu) would override RES_SCALE; the last two: builds from before frame generation only (comparisons)
 # settings.ini wins over the environment in the game, so a -GameEnv value for one of these keys (e.g. RES_SCALE=3,
 # FRAME_GEN=dlss for a frame generation test) goes into settings.ini instead of the default.
 foreach ($k in @($benchKeys.Keys)) { if ($extraEnv.Contains($k)) { $benchKeys[$k] = $extraEnv[$k] } }
