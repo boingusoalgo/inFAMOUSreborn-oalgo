@@ -7505,7 +7505,9 @@ static void uw_record_classify(D3D12DrawRecord* dr, const rsx_state* st, int ind
         /* Screen-edge overlays (directional hit / low-health blood): the game draws them as strips that hug one
          * edge of the 16:9 screen and bleed past it. A strip spanning most of the width (top / bottom) is drawn over
          * the whole output width; one that bleeds off the left or right edge is attached to that screen edge. */
-        else if (nx1 - nx0 >= 1.5f) cls = 2;   /* >= 75 % of the width (the bands are not symmetric: -1.05..0.79 seen) */
+        /* >= 75 % of the width and reaching well into both halves (the bands are not symmetric: -1.05..0.79 seen).
+         * A corner splat (-1.57..0.05) is long too but belongs to one edge: it falls through to the edge rules. */
+        else if (nx1 - nx0 >= 1.5f && nx0 <= -0.7f && nx1 >= 0.7f) cls = 2;
         else if (nx0 < -1.01f) cls = 4;
         else if (nx1 > 1.01f) cls = 5;
         else {
