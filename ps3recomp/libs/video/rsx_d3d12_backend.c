@@ -7344,19 +7344,22 @@ static int uw_fullscreen_quad(const D3D12DrawRecord* dr)
     const unsigned char* vm = s_vpc_map[s_rf_parity][dr->vb_chunk];
     const u32 vstr = (dr->vb_stride >= 16u && dr->vb_stride <= 256u) ? dr->vb_stride : 256u;
     if (!vm || (u64)dr->vb_byte_offset + (u64)dr->vertex_count * vstr > (u64)s_vp_max_verts * 256u) return 0;
-    float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f;
+    float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f, za = 0.0f;
     for (u32 k = 0; k < dr->vertex_count; k++) {
         float v[4]; memcpy(v, vm + dr->vb_byte_offset + (size_t)k * vstr, sizeof v);
         if (!(v[0] == v[0]) || !(v[1] == v[1])) return 0;
         if (v[0] < x0) x0 = v[0]; if (v[0] > x1) x1 = v[0]; if (v[1] < y0) y0 = v[1]; if (v[1] > y1) y1 = v[1];
+        if (fabsf(v[2]) > za) za = fabsf(v[2]);
     }
     const float gw = (float)s_d3d.width, gh = (float)s_d3d.height;
     int full = 0;
-    #define UWN(a, b, t) (fabsf((a) - (b)) <= (t))
-    if (UWN(x0, -1.0f, 0.02f) && UWN(x1, 1.0f, 0.02f) && UWN(y0, -1.0f, 0.02f) && UWN(y1, 1.0f, 0.02f)) full = 1;
-    else if (UWN(x0, 0.0f, 0.01f) && UWN(x1, 1.0f, 0.01f) && UWN(y0, 0.0f, 0.01f) && UWN(y1, 1.0f, 0.01f)) full = 1;
-    else if (x0 <= 0.01f * gw && x1 >= 0.99f * gw && y0 <= 0.01f * gh && y1 >= 0.99f * gh && x1 <= 1.05f * gw && y1 <= 1.05f * gh) full = 1;
-    #undef UWN
+    /* 1 = covers the whole screen (overshoot allowed): NDC, 0..1 or guest pixels */
+    if (x0 <= -0.98f && x1 >= 0.98f && y0 <= -0.98f && y1 >= 0.98f && x1 <= 3.0f && y1 <= 3.0f && x0 >= -3.0f && y0 >= -3.0f) full = 1;
+    else if (x0 <= 0.01f && x1 >= 0.99f && y0 <= 0.01f && y1 >= 0.99f && x1 <= 2.0f && y1 <= 2.0f && x0 >= -1.0f && y0 >= -1.0f) full = 1;
+    else if (x0 <= 0.01f * gw && x1 >= 0.99f * gw && y0 <= 0.01f * gh && y1 >= 0.99f * gh && x1 <= 1.6f * gw && y1 <= 1.6f * gh && x0 >= -0.6f * gw && y0 >= -0.6f * gh) full = 1;
+    /* 3 = world-space positions (markers / billboards over things in the world, projected by the game's wide camera):
+     * coordinates far outside any screen range, or a real depth. They are already placed for the full width. */
+    else if (x0 < -0.6f * gw || x1 > 1.6f * gw || y0 < -0.6f * gh || y1 > 1.6f * gh || za > 2.0f) full = 3;
     if (sig) {
         static u32 seen[512]; static int nseen = 0;
         const u32 key = (dr->fp_addr * 2654435761u) ^ dr->vertex_count ^ (dr->tex[0].raw << 7);
@@ -7365,7 +7368,7 @@ static int uw_fullscreen_quad(const D3D12DrawRecord* dr)
             float v0[4]; memcpy(v0, vm + dr->vb_byte_offset, sizeof v0);
             fprintf(stderr, "[UWSIG] f%u fp=0x%X n=%u stride=%u blend=%d vs=%d tex0=0x%X %ux%u pos bbox x %.4g..%.4g y %.4g..%.4g v0=(%.4g %.4g %.4g %.4g) -> %s%c",
                     s_frame_no, dr->fp_addr, dr->vertex_count, vstr, dr->blend, dr->vs_idx, dr->tex[0].raw, dr->tex[0].w, dr->tex[0].h,
-                    x0, x1, y0, y1, v0[0], v0[1], v0[2], v0[3], full && on ? "WIDE" : "pillarbox", 10); }
+                    x0, x1, y0, y1, v0[0], v0[1], v0[2], v0[3], !on || !full ? "pillarbox" : full == 3 ? "WIDE (world)" : "WIDE (full screen)", 10); }
     }
     return on ? full : 0;
 }
