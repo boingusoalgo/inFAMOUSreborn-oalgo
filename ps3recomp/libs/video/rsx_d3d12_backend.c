@@ -7308,7 +7308,9 @@ static void lod_scale_tick(void)
  * memdump\\dump_NNN.bin = "PS3MEM01", u64 frame, then records {u32 guest ea, u32 size, bytes} for every
  * committed, readable region of the 4 GB guest window (vm_base). Guest threads keep running while it writes
  * (a ~1 s stall of the render thread only); good enough to locate structures. */
-static void ps3_guest_memdump(void)
+static void ps3_guest_memdump_lim(u64 lim);
+static void ps3_guest_memdump(void) { ps3_guest_memdump_lim(0x100000000ull); }
+static void ps3_guest_memdump_lim(u64 lim)
 {
     extern uint8_t* vm_base;
     static int idx = 0;
@@ -7321,7 +7323,7 @@ static void ps3_guest_memdump(void)
     fwrite(magic, 1, 8, f);
     u64 frame = (u64)s_d3d.frame_count; fwrite(&frame, 8, 1, f);
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0); QueryPerformanceFrequency(&fq);
-    const uintptr_t base = (uintptr_t)vm_base, end = base + 0x100000000ull;
+    const uintptr_t base = (uintptr_t)vm_base, end = base + lim;
     uintptr_t a = base; u64 total = 0; int nreg = 0;
     while (a < end) {
         MEMORY_BASIC_INFORMATION mbi;
@@ -11757,6 +11759,31 @@ skip_dump_consider: ;
         if (f5x && !f5x_was) { g_lodx_f5_off = !g_lodx_f5_off;
             fprintf(stderr, "[LODX] F5 -> draw-distance scale %s%c", g_lodx_f5_off ? "OFF (original pop-in)" : "ON", 10); }
         f5x_was = f5x; }
+      { /* v258 ultrawide probe (debug): ASPECT_DUMP_AT="frame,frame" writes memdump\\dump_NNN.bin of guest main memory
+         * (EA < 0x40000000) at those frame counts, to find the camera's aspect/projection offline. ASPECT_POKE="ea=float;.."
+         * stores big-endian floats at those guest addresses every frame from ASPECT_POKE_FROM (default 600) on: tests a
+         * candidate without a rebuild. Logs [ASPECTPROBE]. */
+        static int init = 0, ndump = 0, npoke = 0; static u64 dumps[8]; static u32 pea[16]; static float pv[16]; static u64 pfrom = 600;
+        extern uint8_t* vm_base;
+        if (!init) { init = 1;
+            const char* e = getenv("ASPECT_DUMP_AT");
+            while (e && *e && ndump < 8) { dumps[ndump++] = strtoull(e, (char**)&e, 10); while (*e == ',' || *e == ' ') e++; }
+            e = getenv("ASPECT_POKE");
+            while (e && *e && npoke < 16) { pea[npoke] = (u32)strtoul(e, (char**)&e, 0); if (*e == '=') e++;
+                pv[npoke++] = (float)strtod(e, (char**)&e); while (*e == ';' || *e == ',' || *e == ' ') e++; }
+            e = getenv("ASPECT_POKE_FROM"); if (e) pfrom = strtoull(e, NULL, 10);
+            if (ndump || npoke) fprintf(stderr, "[ASPECTPROBE] %d dump frames, %d pokes from frame %llu%c", ndump, npoke, (unsigned long long)pfrom, 10); }
+        const u64 fc = (u64)s_d3d.frame_count;
+        for (int i = 0; i < ndump; i++) if (dumps[i] == fc) {
+            if (vm_base) { const uint8_t* b = vm_base + 0x008E40F0u; char line[512]; int n = 0;
+                for (int k = 0; k < 0x70 && n < 480; k += 4) { u32 x = ((u32)b[k] << 24) | ((u32)b[k+1] << 16) | ((u32)b[k+2] << 8) | b[k+3]; float f; memcpy(&f, &x, 4);
+                    n += snprintf(line + n, sizeof line - n, " %08X(%g)", x, f); }
+                fprintf(stderr, "[ASPECTPROBE] frame %llu cull block 0x008E40F0:%s%c", (unsigned long long)fc, line, 10); }
+            ps3_guest_memdump_lim(0x40000000ull); }
+        if (vm_base && npoke && fc >= pfrom) for (int i = 0; i < npoke; i++) {
+            u32 x; memcpy(&x, &pv[i], 4); uint8_t* b = vm_base + pea[i];
+            b[0] = x >> 24; b[1] = x >> 16; b[2] = x >> 8; b[3] = x; }
+      }
       lodtab_tick();             /* v231 LOD_CLASS_SCALE draw-distance table */
       lod_scale_tick();          /* v160 LOD_DIST_SCALE (+ F5 toggle) */
       { static int f3_was = 0;   /* v159: F3 = guest memory dump + the F9 capture */
