@@ -527,7 +527,7 @@ static MItem s_mi[] = {
                                                         "2560x1080", "3440x1440", "3840x1600", "5120x2160", "5120x1440", "native" },
                                                       { "1280x720 (16:9)", "1920x1080 (16:9)", "2560x1440 (16:9)", "3200x1800 (16:9)", "3840x2160 (4K)",
                                                         "2560x1080 (21:9)", "3440x1440 (21:9)", "3840x1600 (21:9)", "5120x2160 (21:9)", "5120x1440 (32:9)", "Native (monitor)" } },
-    { "UW_HUD",          "HUD Layout",         0, 2, { "1", "0" }, { "Centered 16:9", "Stretched" } },   /* v258: ultrawide only */
+    { "UW_HUD",          "HUD Layout",         0, 3, { "1", "2", "0" }, { "Centered 16:9", "Screen Edges", "Stretched" } },   /* v258: ultrawide only */
     { "SHADOWS",         "Shadows",            1, 2, { "1", "0" }, { "On", "Off" } },
     { "TEX_ANISO",       "Texture Filtering",  1, 5, { "-1", "0", "4", "8", "16" }, { "Game Default", "Bilinear", "4x Anisotropic", "8x Anisotropic", "16x Anisotropic" } },
     { "TEX_MIPS",        "Mipmaps",            1, 2, { "1", "0" }, { "On", "Off" } },

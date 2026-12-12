@@ -7322,12 +7322,15 @@ static void lod_scale_tick(void)
  * (uniform scale s_res_sy, centred) so nothing stretches; draws that sample a full-size scene target (the
  * composite and scene-wide post passes) keep the whole width. UW_HUD=0 stretches everything (old look).
  * UW_HUD_LOG=<frame>: list that frame's display-buffer draws and how each was classified. */
-volatile int g_uw_hud = -1;   /* -1 = env UW_HUD (default 1); the Settings menu's "HUD Layout" row sets it live */
+volatile int g_uw_hud = -1;   /* -1 = env UW_HUD (default 1); the Settings menu's "HUD Layout" row sets it live.
+                               * 1 = centred 16:9, 0 = stretched, 2 = edges (left/right elements move to the screen
+                               * edges at their own size, centre ones stay) */
+static float s_uw_cx = -1.0f;  /* centre x (guest pixels) of the last draw uw_fullscreen_quad measured, < 0 unknown */
 static int uw_hud_mode(void)
 {
     static int m = -1;
-    if (m < 0) { const char* e = getenv("UW_HUD"); m = (e && *e == '0') ? 0 : 1;
-        fprintf(stderr, "[UWHUD] v258 HUD %s on the %.3f-wide output%c", m ? "kept 16:9 in the centre" : "stretched (UW_HUD=0)", 16.0 / 9.0 * s_uw_k, 10); }
+    if (m < 0) { const char* e = getenv("UW_HUD"); m = (e && *e == '0') ? 0 : (e && *e == '2') ? 2 : 1;
+        fprintf(stderr, "[UWHUD] v258 HUD %s on the %.3f-wide output%c", m == 2 ? "at the screen edges (UW_HUD=2)" : m ? "kept 16:9 in the centre" : "stretched (UW_HUD=0)", 16.0 / 9.0 * s_uw_k, 10); }
     return g_uw_hud >= 0 ? g_uw_hud : m;
 }
 /* A full-screen overlay (damage / low-health vignette, fades, flashes, menu dimming) must cover the whole width even
@@ -7339,6 +7342,7 @@ static int uw_fullscreen_quad(const D3D12DrawRecord* dr)
     static int on = -1, sig = -1;
     if (on < 0) { const char* e = getenv("UW_HUD_FS"); on = (e && *e == '0') ? 0 : 1;
                   e = getenv("UW_HUD_SIG"); sig = (e && *e == '1') ? 1 : 0; }
+    s_uw_cx = -1.0f;
     if ((!on && !sig) || !dr->is_vp || dr->vertex_count < 3 || dr->vertex_count > 4096) return 0;
     if (dr->vb_chunk >= VP_MAX_CHUNKS) return 0;   /* VCACHE record: not in the per-frame chunks */
     const unsigned char* vm = s_vpc_map[s_rf_parity][dr->vb_chunk];
@@ -7353,6 +7357,8 @@ static int uw_fullscreen_quad(const D3D12DrawRecord* dr)
     }
     const float gw = (float)s_d3d.width, gh = (float)s_d3d.height;
     int full = 0;
+    if (x0 >= -1.05f && x1 <= 1.05f && y0 >= -1.05f && y1 <= 1.05f) s_uw_cx = (x0 + x1 + 2.0f) * 0.25f * gw;   /* NDC */
+    else if (x0 >= -0.05f * gw && x1 <= 1.05f * gw) s_uw_cx = (x0 + x1) * 0.5f;                              /* pixels */
     /* 1 = covers the whole screen (overshoot allowed): NDC, 0..1 or guest pixels */
     if (x0 <= -0.98f && x1 >= 0.98f && y0 <= -0.98f && y1 >= 0.98f && x1 <= 3.0f && y1 <= 3.0f && x0 >= -3.0f && y0 >= -3.0f) full = 1;
     else if (x0 <= 0.01f && x1 >= 0.99f && y0 <= 0.01f && y1 >= 0.99f && x1 <= 2.0f && y1 <= 2.0f && x0 >= -1.0f && y0 >= -1.0f) full = 1;
@@ -7392,7 +7398,12 @@ static void uw_hud_viewport(const D3D12DrawRecord* dr, int used_guest_vp, float 
                   dr->vertex_count, dr->blend, used_guest_vp ? "guest" : "full", dr->vp_x, dr->vp_y, dr->vp_w, dr->vp_h,
                   dr->tex[0].raw, dr->tex_rt[0], wide == 2 ? "WIDE (full-screen quad)" : wide ? "WIDE (scene)" : "pillarbox", 10); } }
     if (wide) return;
-    const float k = s_res_sy, bw = (float)s_d3d.width * k, off = (tw - bw) * 0.5f;
+    const float k = s_res_sy, bw = (float)s_d3d.width * k;
+    float off = (tw - bw) * 0.5f;
+    if (uw_hud_mode() == 2 && s_uw_cx >= 0.0f) {   /* edges: by which third of the 16:9 screen the draw sits in */
+        if (s_uw_cx < 0.4f * (float)s_d3d.width) off = 0.0f;
+        else if (s_uw_cx > 0.6f * (float)s_d3d.width) off = tw - bw;
+    }
     float gx = 0.0f, gy = 0.0f, gw = (float)s_d3d.width, gh = (float)s_d3d.height;
     if (used_guest_vp) { gx = (float)dr->vp_x; gy = (float)dr->vp_y; gw = (float)dr->vp_w; gh = (float)dr->vp_h; }
     dvp->TopLeftX = off + gx * k; dvp->TopLeftY = gy * k;

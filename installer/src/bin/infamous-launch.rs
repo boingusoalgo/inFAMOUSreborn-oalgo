@@ -247,9 +247,9 @@ const DISPLAY: &[Row] = &[
     Row {
         key: "UW_HUD",
         label: "HUD Layout",
-        hint: "Ultrawide resolutions only: keep the HUD in the middle 16:9, or stretch it to the full width.",
-        vals: &["1", "0"],
-        names: &["Centered 16:9", "Stretched"],
+        hint: "Ultrawide only: HUD in the middle 16:9, moved to the screen edges at its own size, or stretched.",
+        vals: &["1", "2", "0"],
+        names: &["Centered 16:9", "Screen Edges", "Stretched"],
         fallback: 0,
     },
     Row {
