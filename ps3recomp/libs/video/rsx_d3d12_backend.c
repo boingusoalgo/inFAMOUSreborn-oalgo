@@ -11831,6 +11831,25 @@ skip_dump_consider: ;
                 fprintf(stderr, "[ASPECTPROBE] frame %llu cull block 0x008E40F0:%s%c", (unsigned long long)fc, line, 10); }
             { const char* le = getenv("ASPECT_DUMP_LIM");   /* default: all guest memory (main + heaps + local) */
               ps3_guest_memdump_lim(le ? strtoull(le, NULL, 0) : 0x100000000ull); } }
+        { /* ASPECT_REPLACE="lo-hi:old=new;..": every frame from ASPECT_POKE_FROM, each big-endian float in guest
+           * [lo, hi) within 1e-5 of old becomes new (and stays new) -- tests a whole group of candidates at once. */
+          static int nr = -1; static u32 rlo[8], rhi[8]; static float rold[8], rnew[8];
+          if (nr < 0) { nr = 0; const char* e = getenv("ASPECT_REPLACE");
+              while (e && *e && nr < 8) { rlo[nr] = (u32)strtoul(e, (char**)&e, 0); if (*e == '-') e++;
+                  rhi[nr] = (u32)strtoul(e, (char**)&e, 0); if (*e == ':') e++;
+                  rold[nr] = (float)strtod(e, (char**)&e); if (*e == '=') e++;
+                  rnew[nr] = (float)strtod(e, (char**)&e); while (*e == ';' || *e == ' ') e++;
+                  if (rhi[nr] > rlo[nr] && rhi[nr] - rlo[nr] <= 0x4000000u) nr++; }
+              if (nr) fprintf(stderr, "[ASPECTPROBE] %d replace ranges%c", nr, 10); }
+          static int nlog = 0;
+          if (vm_base && nr && fc >= pfrom) for (int r = 0; r < nr; r++) {
+              int cnt = 0;
+              for (u32 a = rlo[r] & ~3u; a + 4 <= rhi[r]; a += 4) {
+                  uint8_t* b = vm_base + a; u32 x = ((u32)b[0] << 24) | ((u32)b[1] << 16) | ((u32)b[2] << 8) | b[3]; float f; memcpy(&f, &x, 4);
+                  if (f > rold[r] - 1e-5f && f < rold[r] + 1e-5f) { memcpy(&x, &rnew[r], 4);
+                      b[0] = x >> 24; b[1] = x >> 16; b[2] = x >> 8; b[3] = x; cnt++;
+                      if (nlog < 64) { nlog++; fprintf(stderr, "[ASPECTPROBE] frame %llu replaced %g at 0x%08X%c", (unsigned long long)fc, f, a, 10); } } }
+          } }
         if (vm_base && npoke && fc >= pfrom) for (int i = 0; i < npoke; i++) {
             u32 x; memcpy(&x, &pv[i], 4); uint8_t* b = vm_base + pea[i];
             b[0] = x >> 24; b[1] = x >> 16; b[2] = x >> 8; b[3] = x; }
