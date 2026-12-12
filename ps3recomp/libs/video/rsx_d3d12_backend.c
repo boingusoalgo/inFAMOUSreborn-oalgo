@@ -7322,12 +7322,39 @@ static void lod_scale_tick(void)
  * (uniform scale s_res_sy, centred) so nothing stretches; draws that sample a full-size scene target (the
  * composite and scene-wide post passes) keep the whole width. UW_HUD=0 stretches everything (old look).
  * UW_HUD_LOG=<frame>: list that frame's display-buffer draws and how each was classified. */
+volatile int g_uw_hud = -1;   /* -1 = env UW_HUD (default 1); the Settings menu's "HUD Layout" row sets it live */
 static int uw_hud_mode(void)
 {
     static int m = -1;
     if (m < 0) { const char* e = getenv("UW_HUD"); m = (e && *e == '0') ? 0 : 1;
-        fprintf(stderr, "[UWHUD] v258 HUD %s on the %.3f-wide output%c", m ? "pillarboxed to 16:9" : "stretched (UW_HUD=0)", 16.0 / 9.0 * s_uw_k, 10); }
-    return m;
+        fprintf(stderr, "[UWHUD] v258 HUD %s on the %.3f-wide output%c", m ? "kept 16:9 in the centre" : "stretched (UW_HUD=0)", 16.0 / 9.0 * s_uw_k, 10); }
+    return g_uw_hud >= 0 ? g_uw_hud : m;
+}
+/* A full-screen overlay (damage / low-health vignette, fades, flashes, menu dimming) must cover the whole width even
+ * though it is drawn after the composite: a quad (<= 6 vertices) whose position attribute (slot 0 of the converted
+ * vertices) spans the whole screen -- in NDC (-1..1), normalised (0..1) or guest pixels (0..1280 x 0..720). */
+static int uw_fullscreen_quad(const D3D12DrawRecord* dr)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("UW_HUD_FS"); on = (e && *e == '0') ? 0 : 1; }
+    if (!on || !dr->is_vp || dr->vertex_count < 3 || dr->vertex_count > 6) return 0;
+    if (dr->vb_chunk >= VP_MAX_CHUNKS) return 0;   /* VCACHE record: not in the per-frame chunks */
+    const unsigned char* vm = s_vpc_map[s_rf_parity][dr->vb_chunk];
+    const u32 vstr = (dr->vb_stride >= 16u && dr->vb_stride <= 256u) ? dr->vb_stride : 256u;
+    if (!vm || (u64)dr->vb_byte_offset + (u64)dr->vertex_count * vstr > (u64)s_vp_max_verts * 256u) return 0;
+    float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f;
+    for (u32 k = 0; k < dr->vertex_count; k++) {
+        float v[2]; memcpy(v, vm + dr->vb_byte_offset + (size_t)k * vstr, sizeof v);
+        if (!(v[0] == v[0]) || !(v[1] == v[1])) return 0;
+        if (v[0] < x0) x0 = v[0]; if (v[0] > x1) x1 = v[0]; if (v[1] < y0) y0 = v[1]; if (v[1] > y1) y1 = v[1];
+    }
+    const float gw = (float)s_d3d.width, gh = (float)s_d3d.height;
+    #define UWN(a, b, t) (fabsf((a) - (b)) <= (t))
+    if (UWN(x0, -1.0f, 0.02f) && UWN(x1, 1.0f, 0.02f) && UWN(y0, -1.0f, 0.02f) && UWN(y1, 1.0f, 0.02f)) return 1;
+    if (UWN(x0, 0.0f, 0.01f) && UWN(x1, 1.0f, 0.01f) && UWN(y0, 0.0f, 0.01f) && UWN(y1, 1.0f, 0.01f)) return 1;
+    if (x0 <= 0.01f * gw && x1 >= 0.99f * gw && y0 <= 0.01f * gh && y1 >= 0.99f * gh && x1 <= 1.05f * gw && y1 <= 1.05f * gh) return 1;
+    #undef UWN
+    return 0;
 }
 static int uw_scene_wide(const D3D12DrawRecord* dr)
 {
@@ -7336,7 +7363,7 @@ static int uw_scene_wide(const D3D12DrawRecord* dr)
         const int rt = dr->tex_rt[u];
         if (rt >= 0 && s_d3d.off_rt[rt].w == RBW && s_d3d.off_rt[rt].h == RBH) return 1;
     }
-    return 0;
+    return uw_fullscreen_quad(dr) ? 2 : 0;
 }
 static void uw_hud_viewport(const D3D12DrawRecord* dr, int used_guest_vp, float tw, D3D12_VIEWPORT* dvp)
 {
@@ -7347,7 +7374,7 @@ static void uw_hud_viewport(const D3D12DrawRecord* dr, int used_guest_vp, float 
       if (lf >= 0 && (long long)s_frame_no >= lf && nlog < 400) { nlog++;
           fprintf(stderr, "[UWHUD] f%u fp=0x%X n=%u blend=%d vp=%s(%u,%u %ux%u) tex0=0x%X rt0=%d %s%c", s_frame_no, dr->fp_addr,
                   dr->vertex_count, dr->blend, used_guest_vp ? "guest" : "full", dr->vp_x, dr->vp_y, dr->vp_w, dr->vp_h,
-                  dr->tex[0].raw, dr->tex_rt[0], wide ? "WIDE" : "pillarbox", 10); } }
+                  dr->tex[0].raw, dr->tex_rt[0], wide == 2 ? "WIDE (full-screen quad)" : wide ? "WIDE (scene)" : "pillarbox", 10); } }
     if (wide) return;
     const float k = s_res_sy, bw = (float)s_d3d.width * k, off = (tw - bw) * 0.5f;
     float gx = 0.0f, gy = 0.0f, gw = (float)s_d3d.width, gh = (float)s_d3d.height;

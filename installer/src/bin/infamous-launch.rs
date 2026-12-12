@@ -245,6 +245,14 @@ const DISPLAY: &[Row] = &[
         fallback: 4,
     },
     Row {
+        key: "UW_HUD",
+        label: "HUD Layout",
+        hint: "Ultrawide resolutions only: keep the HUD in the middle 16:9, or stretch it to the full width.",
+        vals: &["1", "0"],
+        names: &["Centered 16:9", "Stretched"],
+        fallback: 0,
+    },
+    Row {
         key: "PRESENT_VSYNC",
         label: "V-Sync",
         hint: "Synchronise frames with the monitor's refresh rate.",
@@ -384,6 +392,7 @@ const INI_ORDER: &[&str] = &[
     "KBM_GLYPHS",
     "PAD_MOUSE_SPEED",
     "RESOLUTION",
+    "UW_HUD",
     "SHADOWS",
     "TEX_ANISO",
     "TEX_MIPS",

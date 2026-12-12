@@ -577,7 +577,7 @@ static void load_settings_ini(void)
     FILE* f = fopen("settings.ini", "r");
     if (!f) return;
     static const char* keys[] = { "FULLSCREEN", "PRESENT_VSYNC", "UI_FPS_CAP", "KBM_GLYPHS", "PAD_MOUSE_SPEED",
-                                  "RES_SCALE", "RESOLUTION", "SHADOWS", "TEX_ANISO", "TEX_MIPS",
+                                  "RES_SCALE", "RESOLUTION", "UW_HUD", "SHADOWS", "TEX_ANISO", "TEX_MIPS",
                                   "FRAME_GEN", "PS3_LANG" };   /* v243K menu rows (were silently dropped). An old
                                   * UPSCALER / FSR_FG line (upscaling builds) is ignored: frame generation stays off until
                                   * it is picked again; the menu drops those lines the next time it saves. */
