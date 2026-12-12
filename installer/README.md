@@ -78,6 +78,26 @@ chosen folder, copies the game out of the disc image, runs `infamous-installer i
 creates `inFamous.exe` (starts the game without a console) plus desktop/Start-menu shortcuts.
 Running it again on the same folder repairs/updates and only redoes what changed.
 
+### The launcher (`inFamous.exe`)
+
+`src/bin/infamous-launch/` is the window players see before the game: the settings of the in-game
+Settings menu on one page and **Play**. It paints itself (tiny-skia for shapes, the fonts in
+`assets/fonts/`, SIL Open Font License, see `assets/fonts/OFL.txt`), so it looks the same on every
+Windows version; the picture at the top (storm, skyline, lightning, title lettering) is generated
+by `art.rs`, there are no image files and nothing from the game. `model.rs` holds the settings
+table (keep it in step with `ps3recomp/libs/video/rsx_ui_overlay.c`), `ui.rs` the layout and the
+mouse/keyboard handling, `win.rs` the Windows window.
+
+```bat
+cargo test --release --bin infamous-launch
+target\release\infamous-launch.exe --settings-only --cwd some\folder --screenshot preview.png --monitor 3440x1440
+```
+
+`--screenshot` paints the window into a PNG without opening it (it also works on Linux and macOS,
+which is how the previews are made); `--scale 1.5` and `--do "click:320,295;move:420,420"` show
+other scalings and states (the steps are listed at the top of `main.rs`). Keys in the window: Tab /
+arrows move, left / right change a setting, Space opens a list, Enter plays, Esc closes.
+
 Build it (maintainer, after `make-patches`):
 
 ```bat
