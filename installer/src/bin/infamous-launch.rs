@@ -255,79 +255,28 @@ const DISPLAY: &[Row] = &[
     },
 ];
 
-const UPSCALER_BOTH: Row = Row {
-    key: "UPSCALER",
-    label: "Upscaling",
-    hint: "NVIDIA DLSS needs an RTX graphics card; AMD FSR works on any modern GPU.",
-    vals: &[
-        "off",
-        "dlaa",
-        "dlss_quality",
-        "dlss_balanced",
-        "dlss_performance",
-        "fsr_native",
-        "fsr_quality",
-        "fsr_balanced",
-        "fsr_performance",
-    ],
-    names: &[
-        "Off",
-        "NVIDIA DLAA",
-        "DLSS Quality",
-        "DLSS Balanced",
-        "DLSS Performance",
-        "FSR Native AA",
-        "FSR Quality",
-        "FSR Balanced",
-        "FSR Performance",
-    ],
+// Frame generation (no upscaling): which choices exist depends on the SDKs the game was built with.
+const FRAME_GEN_BOTH: Row = Row {
+    key: "FRAME_GEN",
+    label: "Frame Generation",
+    hint: "DLSS frame generation needs an RTX 40 or 50 series card; AMD FSR works on any modern GPU.",
+    vals: &["off", "dlss", "fsr"],
+    names: &["Off", "On (DLSS)", "On (FSR)"],
     fallback: 0,
 };
-const UPSCALER_DLSS: Row = Row {
-    key: "UPSCALER",
-    label: "Upscaling",
-    hint: "NVIDIA DLSS needs an RTX graphics card.",
-    vals: &[
-        "off",
-        "dlaa",
-        "dlss_quality",
-        "dlss_balanced",
-        "dlss_performance",
-    ],
-    names: &[
-        "Off",
-        "NVIDIA DLAA",
-        "DLSS Quality",
-        "DLSS Balanced",
-        "DLSS Performance",
-    ],
+const FRAME_GEN_DLSS: Row = Row {
+    key: "FRAME_GEN",
+    label: "Frame Generation",
+    hint: "DLSS frame generation needs an RTX 40 or 50 series card.",
+    vals: &["off", "dlss"],
+    names: &["Off", "On (DLSS)"],
     fallback: 0,
 };
-const UPSCALER_FSR: Row = Row {
-    key: "UPSCALER",
-    label: "Upscaling",
-    hint: "AMD FidelityFX Super Resolution.",
-    vals: &[
-        "off",
-        "fsr_native",
-        "fsr_quality",
-        "fsr_balanced",
-        "fsr_performance",
-    ],
-    names: &[
-        "Off",
-        "FSR Native AA",
-        "FSR Quality",
-        "FSR Balanced",
-        "FSR Performance",
-    ],
-    fallback: 0,
-};
-const FRAME_GEN: Row = Row {
-    key: "FSR_FG",
+const FRAME_GEN_FSR: Row = Row {
+    key: "FRAME_GEN",
     label: "Frame Generation",
     hint: "AMD FSR frame generation.",
-    vals: &["0", "1"],
+    vals: &["off", "fsr"],
     names: &["Off", "On (FSR)"],
     fallback: 0,
 };
@@ -430,8 +379,7 @@ const INI_ORDER: &[&str] = &[
     "SHADOWS",
     "TEX_ANISO",
     "TEX_MIPS",
-    "UPSCALER",
-    "FSR_FG",
+    "FRAME_GEN",
     "PS3_LANG",
 ];
 
@@ -454,13 +402,15 @@ impl Row {
     }
 }
 
-// ---- which upscaler rows this build has --------------------------------------------------------
+// ---- which frame generation choices this build has ----------------------------------------------
 
-/// The DLSS / FSR rows only exist in a game built with those SDKs; their menu labels are then
-/// compiled into the exe, so look for them. Cached per exe (size + modified time).
+/// DLSS / FSR frame generation only exist in a game built with those SDKs; their menu labels are
+/// then compiled into the exe, so look for them. Cached per exe (size + modified time).
 #[derive(Clone, Copy, Default)]
 struct Features {
+    /// DLSS frame generation (NVIDIA Streamline SDK)
     dlss: bool,
+    /// FSR frame generation (AMD FSR SDK)
     fsr: bool,
 }
 
@@ -483,8 +433,8 @@ fn scan_features(exe: &Path, cache: &Path) -> Features {
             let mut f = Features::default();
             for l in it {
                 match l.trim() {
-                    "dlss" => f.dlss = true,
-                    "fsr" => f.fsr = true,
+                    "dlss_fg" => f.dlss = true,
+                    "fsr_fg" => f.fsr = true,
                     _ => {}
                 }
             }
@@ -492,7 +442,7 @@ fn scan_features(exe: &Path, cache: &Path) -> Features {
         }
     }
     let mut f = Features::default();
-    let needles: [&[u8]; 2] = [b"DLSS Quality\0", b"FSR Quality\0"];
+    let needles: [&[u8]; 2] = [b"On (DLSS)\0", b"On (FSR)\0"];
     if let Ok(mut file) = std::fs::File::open(exe) {
         use std::io::Read;
         let keep = 16usize;
@@ -521,10 +471,10 @@ fn scan_features(exe: &Path, cache: &Path) -> Features {
         if let Some(stamp) = stamp {
             let mut t = stamp;
             if f.dlss {
-                t.push_str("\ndlss");
+                t.push_str("\ndlss_fg");
             }
             if f.fsr {
-                t.push_str("\nfsr");
+                t.push_str("\nfsr_fg");
             }
             t.push('\n');
             let _ = std::fs::write(cache, t);
@@ -546,8 +496,8 @@ fn cached_features(exe: &Path, cache: &Path) -> Option<Features> {
     let mut f = Features::default();
     for l in it {
         match l.trim() {
-            "dlss" => f.dlss = true,
-            "fsr" => f.fsr = true,
+            "dlss_fg" => f.dlss = true,
+            "fsr_fg" => f.fsr = true,
             _ => {}
         }
     }
@@ -597,13 +547,10 @@ impl State {
         let mut gfx: Vec<&'static Row> = Vec::new();
         if let Some(f) = self.features {
             match (f.dlss, f.fsr) {
-                (true, true) => gfx.push(&UPSCALER_BOTH),
-                (true, false) => gfx.push(&UPSCALER_DLSS),
-                (false, true) => gfx.push(&UPSCALER_FSR),
+                (true, true) => gfx.push(&FRAME_GEN_BOTH),
+                (true, false) => gfx.push(&FRAME_GEN_DLSS),
+                (false, true) => gfx.push(&FRAME_GEN_FSR),
                 _ => {}
-            }
-            if f.fsr {
-                gfx.push(&FRAME_GEN);
             }
         }
         gfx.extend(QUALITY.iter());
@@ -654,6 +601,9 @@ impl State {
     fn save(&mut self) -> Result<(), String> {
         let rows: Vec<&'static Row> = self.groups().into_iter().flatten().collect();
         let mut vals = self.ini.clone();
+        // Upscaling is gone and frame generation has its own key now: old builds' lines are dropped.
+        vals.remove("UPSCALER");
+        vals.remove("FSR_FG");
         for (k, &i) in &self.cur {
             if let Some(r) = rows.iter().find(|r| r.key == *k) {
                 vals.insert(k.to_string(), r.vals[i.min(r.vals.len() - 1)].to_string());

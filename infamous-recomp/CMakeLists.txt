@@ -33,7 +33,7 @@ if(PORT_SCRUB_PRIVATE AND EXISTS "${_scrub_root}/.installer"
     foreach(_f IN LISTS _scrub_docs)
         string(TOLOWER "${_f}" _fl)
         file(RELATIVE_PATH _rel "${_scrub_root}" "${_fl}")
-        if(_rel MATCHES "^(infamous \\(europe\\)|sdl3/|fsr-sdk/|dlss-sdk/)" OR
+        if(_rel MATCHES "^(infamous \\(europe\\)|sdl3/|fsr-sdk/|dlss-sdk/|sl-sdk/)" OR
            _rel MATCHES "(^|/)(gamedata[^/]*|savedata[^/]*|dev_hdd0|build|build-[^/]*|out|target|shadercache)/")
             continue()
         endif()

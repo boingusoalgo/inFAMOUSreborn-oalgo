@@ -90,39 +90,39 @@ Max Health x2/x5/x10, Add XP, Karma +/-, Kill Enemies / Civilians, Super Speed
 and Player Model (play as Zeke, Trish, Kessler, Alden or John). Set `TRAINER=0`
 to turn it off.
 
-## DLSS and FSR (optional)
+## Frame generation (optional)
 
-The game can use NVIDIA DLSS / DLAA or AMD FSR for upscaling, and AMD FSR frame generation.
-They are not included in the download because NVIDIA and AMD distribute their SDKs themselves,
-but both are free and take a few minutes to add.
+The game can use NVIDIA DLSS frame generation or AMD FSR frame generation: a generated frame goes between every
+two real ones, at the game's own resolution (there is no upscaling). They are not included in the download
+because NVIDIA and AMD distribute their SDKs themselves, but both are free and take a few minutes to add.
 
-- **DLSS** needs an NVIDIA RTX graphics card.
-- **FSR** works on any modern GPU (NVIDIA, AMD or Intel). FSR 4 needs a Radeon RX 9000 card;
-  other cards get FSR 3.1 automatically.
+- **DLSS frame generation** needs an NVIDIA RTX 40 or 50 series card and Windows' **Hardware-accelerated
+  GPU scheduling** turned on (Settings > System > Display > Graphics). NVIDIA Reflex low latency turns on
+  with it automatically.
+- **FSR frame generation** works on any modern GPU (NVIDIA, AMD or Intel).
 
-**1. Download the SDK(s) you want.** You need the **source code**, not a Windows or Linux demo.
-On the page, click the green **Code** button, then **Download ZIP**. If you go through the
-Releases page instead, pick **Source code (zip)**, not the files with "demo" or "samples" in the name.
+**1. Download the SDK for the one you want.**
 
 | For | Download | Rename the extracted folder to |
 |---|---|---|
-| DLSS / DLAA | [github.com/NVIDIA/DLSS](https://github.com/NVIDIA/DLSS) | `dlss-sdk` |
-| FSR and frame generation | [github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) | `fsr-sdk` |
+| DLSS frame generation | [github.com/NVIDIA-RTX/Streamline](https://github.com/NVIDIA-RTX/Streamline) **Releases** page: `streamline-sdk-v2.x.x.zip` (not the source code zip) | `sl-sdk` |
+| FSR frame generation | [github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK): the green **Code** button, then **Download ZIP** (or **Source code (zip)** on the Releases page, not the demo or samples files) | `fsr-sdk` |
 
 **2. Put the folder(s) in your inFamous install folder**, next to `infamous-recomp` and
 `ps3recomp`:
 
 ```
 inFamous\
-  dlss-sdk\        <- contains include\ and lib\
+  sl-sdk\          <- contains include\ and bin\
   fsr-sdk\         <- contains Kits\
   infamous-recomp\
   ps3recomp\
   ...
 ```
 
-Make sure you don't end up with a folder inside a folder (`dlss-sdk\DLSS-main\include`).
-`include` (DLSS) or `Kits` (FSR) must be directly inside.
+Make sure you don't end up with a folder inside a folder (`sl-sdk\streamline-sdk-v2.x.x\include`).
+`include` (Streamline) or `Kits` (FSR) must be directly inside. A `dlss-sdk` folder from an older version
+is no longer used and can be deleted.
 
 **3. Rebuild the game once.** Open a Command Prompt in the install folder and run:
 
@@ -134,12 +134,11 @@ type nul > .installer\update.pending
 This rebuilds the game with the SDK(s), which takes a while. Any later update also picks them up
 automatically, so you only do this once.
 
-**4. Turn it on in game:** pause, then **Settings**, then **Upscaling** (DLAA, DLSS Quality /
-Balanced / Performance, FSR Native AA / Quality / Balanced / Performance) and **Frame
-Generation**. The same options are in the launcher's options window. Upscaling and frame
-generation apply after a restart.
+**4. Turn it on in game:** pause, then **Settings**, then **Frame Generation**: Off, On (DLSS) or
+On (FSR). The launcher's options window has the same choice. It applies after a restart and is off by
+default. Frame generation turns itself off in menus, loading screens and videos.
 
-If the **Upscaling** row is missing, the build didn't find the SDK: check the folder names and
+If the **Frame Generation** row is missing, the build didn't find the SDK: check the folder names and
 layout from step 2, then repeat step 3.
 
 ## How it works
