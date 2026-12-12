@@ -258,7 +258,7 @@ typedef struct {
     u32 ib_off, index_count, ib_stamp;
     /* v258 ultrawide HUD: where this display-buffer draw lands on screen, worked out at record time (uw_record_classify).
      * Valid only when uw_stamp == s_frame_no. uw_cls: 0 unknown, 1 HUD element, 2 covers the screen, 3 in the world
-     * (perspective). uw_cx: 0 unknown, else 1 + centre x as a 0..65534 fraction of the draw's viewport. */
+     * (perspective), 4 / 5 bleeds off the left / right screen edge. uw_cx: 0 unknown, else 1 + centre x as a 0..65534 fraction of the draw's viewport. */
     u32 uw_stamp; u16 uw_cx; u8 uw_cls;
 } D3D12DrawRecord;
 
@@ -7434,6 +7434,12 @@ static void uw_record_classify(D3D12DrawRecord* dr, const rsx_state* st, int ind
     if (ok) {
         if (fabsf(w0 - 1.0f) > 0.01f || fabsf(w1 - 1.0f) > 0.01f) cls = 3;
         else if (nx0 <= -0.9f && nx1 >= 0.9f && ny0 <= -0.9f && ny1 >= 0.9f) cls = 2;
+        /* Screen-edge overlays (directional hit / low-health blood): the game draws them as strips that hug one
+         * edge of the 16:9 screen and bleed past it. A strip spanning the whole width (top / bottom) is drawn over
+         * the whole output width; one that bleeds off the left or right edge is attached to that screen edge. */
+        else if (nx0 <= -0.98f && nx1 >= 0.98f) cls = 2;
+        else if (nx0 < -1.01f) cls = 4;
+        else if (nx1 > 1.01f) cls = 5;
         else {
             const float a0 = nx0 < -1.0f ? -1.0f : nx0 > 1.0f ? 1.0f : nx0, a1 = nx1 > 1.0f ? 1.0f : nx1 < -1.0f ? -1.0f : nx1;
             u = ((a0 + a1) * 0.5f + 1.0f) * 0.5f;
@@ -7458,7 +7464,7 @@ static void uw_record_classify(D3D12DrawRecord* dr, const rsx_state* st, int ind
     if (sig) {
         static u32 seen[4096]; static int nseen = 0;
         const u32 zone = u < 0.0f ? 3u : u < 0.4f ? 0u : u > 0.6f ? 2u : 1u;
-        const u32 key = (dr->fp_addr * 2654435761u) ^ (count * 40503u) ^ (dr->tex[0].raw << 7) ^ ((u32)dr->vs_idx << 20) ^
+        const u32 key = (count * 40503u) ^ (dr->tex[0].raw << 7) ^ ((u32)dr->vs_idx << 20) ^
                         ((u32)(cls + 4 * ok + 8 * indexed) << 27) ^ (zone << 13);
         int found = 0; for (int i = 0; i < nseen; i++) if (seen[i] == key) { found = 1; break; }
         if (!found && nseen < 4096) { seen[nseen++] = key;
@@ -7466,7 +7472,7 @@ static void uw_record_classify(D3D12DrawRecord* dr, const rsx_state* st, int ind
                     "%s x %.3f..%.3f y %.3f..%.3f w %.4g..%.4g -> %s cx=%.3f%c",
                     s_frame_no, indexed ? "idx" : "arr", dr->fp_addr, dr->vs_idx, count, first, dr->blend, dr->tex[0].raw, dr->tex[0].w, dr->tex[0].h,
                     dr->vp_x, dr->vp_y, dr->vp_w, dr->vp_h, x0, x1, y0, y1, za, !ok ? "ndc(none)" : sl->ok == 2 ? "ndc(interp)" : "ndc(slice)", nx0, nx1, ny0, ny1, w0, w1,
-                    cls == 2 ? "WIDE (covers screen)" : cls == 3 ? "WIDE (world)" : cls == 1 ? "HUD" : "unknown", u, 10); }
+                    cls == 2 ? "WIDE (covers screen / full-width strip)" : cls == 3 ? "WIDE (world)" : cls == 4 ? "LEFT EDGE" : cls == 5 ? "RIGHT EDGE" : cls == 1 ? "HUD" : "unknown", u, 10); }
     }
 }
 /* Replay side: the viewport of a display-buffer draw on an output wider than 16:9. */
@@ -7483,7 +7489,7 @@ static void uw_hud_viewport(const D3D12DrawRecord* dr, int used_guest_vp, float 
             const int rt = dr->tex_rt[u];
             if (rt >= 0 && s_d3d.off_rt[rt].w == RBW && s_d3d.off_rt[rt].h == RBH) { wide = 1; break; }
         }
-    if (!wide && fs && known && dr->uw_cls >= 2) wide = dr->uw_cls;
+    if (!wide && fs && known && (dr->uw_cls == 2 || dr->uw_cls == 3)) wide = dr->uw_cls;
     { static long long lf = -2; static int nlog = 0;
       if (lf == -2) { const char* e = getenv("UW_HUD_LOG"); lf = e ? atoll(e) : -1; }
       if (lf >= 0 && (long long)s_frame_no >= lf && nlog < 600) { nlog++;
@@ -7496,7 +7502,9 @@ static void uw_hud_viewport(const D3D12DrawRecord* dr, int used_guest_vp, float 
     float off = (tw - bw) * 0.5f;
     float gx = 0.0f, gy = 0.0f, gw = (float)s_d3d.width, gh = (float)s_d3d.height;
     if (used_guest_vp) { gx = (float)dr->vp_x; gy = (float)dr->vp_y; gw = (float)dr->vp_w; gh = (float)dr->vp_h; }
-    if (mode == 2 && known && dr->uw_cx) {   /* Screen Edges: by which part of the 16:9 screen the element sits in */
+    if (fs && known && dr->uw_cls == 4) off = 0.0f;              /* bleeds off the left edge */
+    else if (fs && known && dr->uw_cls == 5) off = tw - bw;      /* ... the right edge */
+    else if (mode == 2 && known && dr->uw_cx) {   /* Screen Edges: by which part of the 16:9 screen the element sits in */
         const float cx = gx + ((float)(dr->uw_cx - 1) / 65534.0f) * gw;
         if (cx < 0.4f * (float)s_d3d.width) off = 0.0f;
         else if (cx > 0.6f * (float)s_d3d.width) off = tw - bw;
