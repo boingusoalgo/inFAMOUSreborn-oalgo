@@ -96,7 +96,7 @@ void shot_write(Shot& s)
     s.pending = 0;
     void* p = nullptr;
     D3D12_RANGE r = { 0, (SIZE_T)s.pitch * s.h };
-    if (FAILED(s.buf->Map(0, &r, &p)) || !p) return;
+    if (FAILED(s.buf->Map(0, &r, &p)) || !p) { fprintf(stderr, "[FGLAT] capture: Map failed%c", 10); return; }
     char path[MAX_PATH + 64];
     snprintf(path, sizeof path, "%s\\fgshot_%03u_%s.png", s_shot_dir, s.k, s.gen ? "gen" : "real");
     /* RGBA8 with the alpha forced opaque */
@@ -109,30 +109,48 @@ void shot_write(Shot& s)
     }
     D3D12_RANGE nw = { 0, 0 };
     s.buf->Unmap(0, &nw);
-    stbi_write_png(path, (int)s.w, (int)s.h, 4, px.data(), (int)s.w * 4);
-    fprintf(stderr, "[FGLAT] wrote %s%c", path, 10);
+    if (stbi_write_png(path, (int)s.w, (int)s.h, 4, px.data(), (int)s.w * 4)) fprintf(stderr, "[FGLAT] wrote %s%c", path, 10);
+    else fprintf(stderr, "[FGLAT] capture: could not write %s%c", path, 10);
 }
 
-void shot_take(IDXGISwapChain* sc, int slot, int gen)
+/* The swap chain that frame generation presents on does not give out its queue (GetDevice fails on it), so the copy
+ * runs on a queue of our own, one present later: by then the image of the earlier present is finished (it was
+ * submitted before that Present call), and its buffer is not drawn into again until the swap chain comes round to
+ * it. */
+ID3D12CommandQueue* s_sq = nullptr;
+struct Req { int armed = 0; UINT idx = 0; int gen = 0; };
+Req s_req[2];
+
+void shot_request(IDXGISwapChain* sc, int slot, int gen)
+{
+    IDXGISwapChain3* sc3 = nullptr;
+    if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3) return;
+    s_req[slot].idx = sc3->GetCurrentBackBufferIndex(); s_req[slot].gen = gen; s_req[slot].armed = 1;
+    sc3->Release();
+}
+
+void shot_take(IDXGISwapChain* sc, int slot, UINT idx, int gen)
 {
     Shot& s = s_shot[slot];
     IDXGISwapChain3* sc3 = nullptr;
     ID3D12CommandQueue* q = nullptr;
     ID3D12Resource* bb = nullptr;
     if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3) return;
-    /* a D3D12 swap chain's "device" is the queue it presents on: the copy goes there, right before this Present */
-    if (SUCCEEDED(sc3->GetDevice(IID_PPV_ARGS(&q))) && q && SUCCEEDED(sc3->GetBuffer(sc3->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&bb))) && bb) {
+    if (SUCCEEDED(sc3->GetBuffer(idx, IID_PPV_ARGS(&bb))) && bb) {
         if (!s_sdev) {
-            q->GetDevice(IID_PPV_ARGS(&s_sdev));
+            bb->GetDevice(IID_PPV_ARGS(&s_sdev));
             if (s_sdev) {
+                D3D12_COMMAND_QUEUE_DESC qd = {}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+                s_sdev->CreateCommandQueue(&qd, IID_PPV_ARGS(&s_sq));
                 s_sdev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s_salloc));
                 if (s_salloc) s_sdev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s_salloc, nullptr, IID_PPV_ARGS(&s_slist));
                 if (s_slist) s_slist->Close();
                 s_sdev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s_sfence));
             }
         }
+        if (s_sq) { q = s_sq; q->AddRef(); }
         const D3D12_RESOURCE_DESC d = bb->GetDesc();
-        if (s_slist && s_sfence && s_sfence->GetCompletedValue() >= s_sfence_v) {
+        if (q && s_slist && s_sfence && s_sfence->GetCompletedValue() >= s_sfence_v) {
             if (!s.buf || s.w != (uint32_t)d.Width || s.h != d.Height) {
                 if (s.buf) { s.buf->Release(); s.buf = nullptr; }
                 s.w = (uint32_t)d.Width; s.h = d.Height; s.pitch = (s.w * 4 + 255) & ~255u;
@@ -166,6 +184,12 @@ void shot_take(IDXGISwapChain* sc, int slot, int gen)
             }
         }
     }
+    {
+        static int said = 0;
+        if (!s.pending && said++ < 3)
+            fprintf(stderr, "[FGLAT] capture skipped: queue %d, back buffer %d, list %d, fence %d, buffer %d, format %d%c", q != nullptr, bb != nullptr,
+                    s_slist != nullptr, s_sfence != nullptr, s.buf != nullptr, bb ? (int)bb->GetDesc().Format : -1, 10);
+    }
     if (bb) bb->Release();
     if (q) q->Release();
     sc3->Release();
@@ -194,12 +218,13 @@ void on_native_present(IDXGISwapChain* sc)
         }
     } else if (exact == 1) { gen = 1; s_n_gen++; }
     for (Shot& s : s_shot) if (s.pending) shot_write(s);
+    for (int i = 0; i < 2; i++) if (s_req[i].armed) { s_req[i].armed = 0; shot_take(sc, i, s_req[i].idx, s_req[i].gen); }
     if (s_shot_every > 0) {
         if (gen) {
             if ((s_gen_count++ % (uint64_t)s_shot_every) == 0 && !s_shot[0].pending && !s_shot[1].pending) {
-                s_shot_k++; shot_take(sc, 0, 1); s_arm_real = 1;
+                s_shot_k++; shot_request(sc, 0, 1); s_arm_real = 1;
             }
-        } else if (s_arm_real) { s_arm_real = 0; shot_take(sc, 1, 0); }
+        } else if (s_arm_real) { s_arm_real = 0; shot_request(sc, 1, 0); }
     }
     report(t.QuadPart);
     ReleaseSRWLockExclusive(&s_lock);
