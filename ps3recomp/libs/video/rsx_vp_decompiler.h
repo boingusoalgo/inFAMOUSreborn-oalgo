@@ -34,6 +34,11 @@ typedef struct rsx_vp_input_analysis {
  * is zero and input_mask is 0xFFFF when an unsupported opcode/control-flow
  * construct makes the result unsafe to narrow.  Returns the instruction
  * count, or -1 for invalid/non-terminated input. */
+/* v258: run a branch-free program on one vertex on the CPU and return o[0] (clip-space position). c = the 512
+ * constants, v = the 16 inputs. Returns 0, or -1 for programs it does not model (flow, CC tests, relative
+ * constant indexing, TXL). */
+int rsx_vp_eval_hpos(const u8* ucode, u32 max_bytes, const float (*c)[4], const float (*v)[4], float hpos[4]);
+
 int rsx_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
                           rsx_vp_input_analysis* analysis);
 

@@ -425,6 +425,7 @@ typedef struct {
     char* src;              /* HLSL source, kept for the PSO-failure dump */
     u32 cuse[16];           /* v46 VCB_PARTIAL: constants this VS reads (bit per vp_c[i]) */
     int cvalid, crel;       /* mask computed / VS indexes constants relatively (copy all) */
+    u8* ucode; u32 ucode_n; /* v258: copy of the program (CPU position evaluation for the ultrawide HUD) */
 } VPVSEntry;
 /* 2026-10-04: 16 -> 256. inFamous in-world uses far more than 16 VPs; eviction
  * memmoves every slot down, which invalidates EVERY FP PSO keyed on a shifted
@@ -3380,7 +3381,7 @@ static int vp_get_vs_impl(const rsx_state* st)
         static int rr = 0;
         slot = rr; rr = (rr + 1) % VP_VS_CACHE;
         if (s_d3d.vp_vs[slot].vs) s_d3d.vp_vs[slot].vs->lpVtbl->Release(s_d3d.vp_vs[slot].vs);
-        free(s_d3d.vp_vs[slot].src);
+        free(s_d3d.vp_vs[slot].src); free(s_d3d.vp_vs[slot].ucode);
         memset(&s_d3d.vp_vs[slot], 0, sizeof(VPVSEntry));
         { static int _w = 0; if ((_w < 4 && _w++ < 4))
             fprintf(stderr, "[VSCACHE] full (%d vertex programs) -- replacing slot %d%c", VP_VS_CACHE, slot, 10); }
@@ -3389,6 +3390,10 @@ static int vp_get_vs_impl(const rsx_state* st)
     s_d3d.vp_vs[slot].vs   = vb;
     { size_t _l = strlen(hlsl) + 1; s_d3d.vp_vs[slot].src = (char*)malloc(_l);
       if (s_d3d.vp_vs[slot].src) memcpy(s_d3d.vp_vs[slot].src, hlsl, _l); }
+    { extern u32 rsx_vp_program_size_instrs(const u8*, u32);   /* v258 */
+      const u32 nb = rsx_vp_program_size_instrs(vuc, vlen) * 16u;
+      s_d3d.vp_vs[slot].ucode = nb ? (u8*)malloc(nb) : NULL;
+      if (s_d3d.vp_vs[slot].ucode) { memcpy(s_d3d.vp_vs[slot].ucode, vuc, nb); s_d3d.vp_vs[slot].ucode_n = nb; } }
     {   /* v46: which constants does this VS read? */
         VPVSEntry* ve = &s_d3d.vp_vs[slot];
         memset(ve->cuse, 0, sizeof ve->cuse); ve->crel = 0; ve->cvalid = 1;
@@ -7349,32 +7354,81 @@ static int uw_fullscreen_quad(const D3D12DrawRecord* dr)
     const u32 vstr = (dr->vb_stride >= 16u && dr->vb_stride <= 256u) ? dr->vb_stride : 256u;
     if (!vm || (u64)dr->vb_byte_offset + (u64)dr->vertex_count * vstr > (u64)s_vp_max_verts * 256u) return 0;
     float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f, za = 0.0f;
+    u32 ex[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };   /* raw extremes: min/max x, y, x+y, x-y */
+    float ev[8] = { 1e30f, -1e30f, 1e30f, -1e30f, 1e30f, -1e30f, 1e30f, -1e30f };
     for (u32 k = 0; k < dr->vertex_count; k++) {
         float v[4]; memcpy(v, vm + dr->vb_byte_offset + (size_t)k * vstr, sizeof v);
         if (!(v[0] == v[0]) || !(v[1] == v[1])) return 0;
         if (v[0] < x0) x0 = v[0]; if (v[0] > x1) x1 = v[0]; if (v[1] < y0) y0 = v[1]; if (v[1] > y1) y1 = v[1];
         if (fabsf(v[2]) > za) za = fabsf(v[2]);
+        const float m[4] = { v[0], v[1], v[0] + v[1], v[0] - v[1] };
+        for (int q = 0; q < 4; q++) {
+            if (m[q] < ev[2 * q]) { ev[2 * q] = m[q]; ex[2 * q] = k; }
+            if (m[q] > ev[2 * q + 1]) { ev[2 * q + 1] = m[q]; ex[2 * q + 1] = k; }
+        }
     }
     const float gw = (float)s_d3d.width, gh = (float)s_d3d.height;
-    int full = 0;
+    int full = 0, how = 0;   /* how: 1 = classified from the program's real (transformed) screen position */
+    /* v258: the HUD's vertices are mostly local (a +-4 quad, a +-66 minimap disc, text from 0) and the vertex
+     * program's constants place them, so the raw positions say nothing about where they land. Run the program on
+     * the CPU for a handful of vertices (the raw extremes + an even sample) to get their clip-space positions. */
+    float nx0 = 1e30f, nx1 = -1e30f, ny0 = 1e30f, ny1 = -1e30f, w0 = 1e30f, w1 = -1e30f;
+    {
+        extern int rsx_vp_eval_hpos(const u8*, u32, const float (*)[4], const float (*)[4], float*);
+        const VPVSEntry* ve = (dr->vs_idx >= 0 && dr->vs_idx < s_d3d.vp_vs_n) ? &s_d3d.vp_vs[dr->vs_idx] : NULL;
+        if (ve && ve->ucode && ve->cvalid && !ve->crel && s_d3d.vp_cb_mapped && dr->vcb_slot < s_max_draws) {
+            static float cst[512][4];
+            const char* cb = (const char*)s_d3d.vp_cb_mapped + ((u64)s_rf_parity * s_max_draws + dr->vcb_slot) * VP_CB_STRIDE;
+            for (u32 i = 0; i < 512u; i++)   /* only the constants this program reads (the rest of the slot is stale) */
+                if ((ve->cuse[i >> 5] >> (i & 31u)) & 1u) memcpy(cst[i], cb + (size_t)i * 16u, 16);
+            u32 pick[16]; int np = 0;
+            for (int q = 0; q < 8; q++) pick[np++] = ex[q];
+            for (int q = 0; q < 8; q++) pick[np++] = (u32)(((u64)dr->vertex_count * (u32)q) / 8u);
+            int ok = 1;
+            for (int q = 0; q < np && ok; q++) {
+                float in[16][4];
+                const unsigned char* vp = vm + dr->vb_byte_offset + (size_t)pick[q] * vstr;
+                for (u32 a = 0; a < 16; a++) {
+                    if ((a + 1u) * 16u <= vstr) memcpy(in[a], vp + a * 16u, 16);
+                    else { in[a][0] = in[a][1] = in[a][2] = 0.0f; in[a][3] = 1.0f; }
+                }
+                float h[4];
+                if (rsx_vp_eval_hpos(ve->ucode, ve->ucode_n, (const float (*)[4])cst, (const float (*)[4])in, h) < 0 ||
+                    !(h[0] == h[0]) || !(h[3] == h[3]) || fabsf(h[3]) < 1e-6f) { ok = 0; break; }
+                const float nx = h[0] / h[3], ny = h[1] / h[3];
+                if (nx < nx0) nx0 = nx; if (nx > nx1) nx1 = nx; if (ny < ny0) ny0 = ny; if (ny > ny1) ny1 = ny;
+                if (h[3] < w0) w0 = h[3]; if (h[3] > w1) w1 = h[3];
+            }
+            if (ok) {
+                how = 1;
+                const float u0 = nx0 < -1.0f ? -1.0f : nx0, u1 = nx1 > 1.0f ? 1.0f : nx1;
+                s_uw_cx = ((u0 + u1) * 0.5f + 1.0f) * 0.5f * gw;   /* in the draw's viewport; the caller adds vp_x */
+                if (nx0 <= -0.98f && nx1 >= 0.98f && ny0 <= -0.98f && ny1 >= 0.98f) full = 1;             /* covers the screen */
+                else if (fabsf(w0 - 1.0f) > 0.01f || fabsf(w1 - 1.0f) > 0.01f) full = 3;                  /* perspective: in the world */
+            }
+        }
+    }
+    if (!how) {
     if (x0 >= -1.05f && x1 <= 1.05f && y0 >= -1.05f && y1 <= 1.05f) s_uw_cx = (x0 + x1 + 2.0f) * 0.25f * gw;   /* NDC */
     else if (x0 >= -0.05f * gw && x1 <= 1.05f * gw) s_uw_cx = (x0 + x1) * 0.5f;                              /* pixels */
     /* 1 = covers the whole screen (overshoot allowed): NDC, 0..1 or guest pixels */
     if (x0 <= -0.98f && x1 >= 0.98f && y0 <= -0.98f && y1 >= 0.98f && x1 <= 3.0f && y1 <= 3.0f && x0 >= -3.0f && y0 >= -3.0f) full = 1;
     else if (x0 <= 0.01f && x1 >= 0.99f && y0 <= 0.01f && y1 >= 0.99f && x1 <= 2.0f && y1 <= 2.0f && x0 >= -1.0f && y0 >= -1.0f) full = 1;
     else if (x0 <= 0.01f * gw && x1 >= 0.99f * gw && y0 <= 0.01f * gh && y1 >= 0.99f * gh && x1 <= 1.6f * gw && y1 <= 1.6f * gh && x0 >= -0.6f * gw && y0 >= -0.6f * gh) full = 1;
-    /* 3 = world-space positions (markers / billboards over things in the world, projected by the game's wide camera):
-     * coordinates far outside any screen range, or a real depth. They are already placed for the full width. */
+    /* 3 = world-space positions: coordinates far outside any screen range, or a real depth */
     else if (x0 < -0.6f * gw || x1 > 1.6f * gw || y0 < -0.6f * gh || y1 > 1.6f * gh || za > 2.0f) full = 3;
+    }
     if (sig) {
-        static u32 seen[512]; static int nseen = 0;
-        const u32 key = (dr->fp_addr * 2654435761u) ^ dr->vertex_count ^ (dr->tex[0].raw << 7);
+        static u32 seen[2048]; static int nseen = 0;
+        const u32 key = (dr->fp_addr * 2654435761u) ^ dr->vertex_count ^ (dr->tex[0].raw << 7) ^ ((u32)dr->vs_idx << 20) ^ ((u32)(full + 4 * how) << 28);
         int found = 0; for (int i = 0; i < nseen; i++) if (seen[i] == key) { found = 1; break; }
-        if (!found && nseen < 512) { seen[nseen++] = key;
+        if (!found && nseen < 2048) { seen[nseen++] = key;
             float v0[4]; memcpy(v0, vm + dr->vb_byte_offset, sizeof v0);
-            fprintf(stderr, "[UWSIG] f%u fp=0x%X n=%u stride=%u blend=%d vs=%d tex0=0x%X %ux%u pos bbox x %.4g..%.4g y %.4g..%.4g v0=(%.4g %.4g %.4g %.4g) -> %s%c",
+            fprintf(stderr, "[UWSIG] f%u fp=0x%X n=%u stride=%u blend=%d vs=%d tex0=0x%X %ux%u pos bbox x %.4g..%.4g y %.4g..%.4g v0=(%.4g %.4g %.4g %.4g) "
+                    "screen %s x %.3g..%.3g y %.3g..%.3g w %.3g..%.3g cx %.0f -> %s%c",
                     s_frame_no, dr->fp_addr, dr->vertex_count, vstr, dr->blend, dr->vs_idx, dr->tex[0].raw, dr->tex[0].w, dr->tex[0].h,
-                    x0, x1, y0, y1, v0[0], v0[1], v0[2], v0[3], !on || !full ? "pillarbox" : full == 3 ? "WIDE (world)" : "WIDE (full screen)", 10); }
+                    x0, x1, y0, y1, v0[0], v0[1], v0[2], v0[3], how ? "(vp)" : "(raw)", nx0, nx1, ny0, ny1, w0, w1, s_uw_cx,
+                    !on || !full ? "pillarbox" : full == 3 ? "WIDE (world)" : "WIDE (full screen)", 10); }
     }
     return on ? full : 0;
 }
@@ -7400,12 +7454,13 @@ static void uw_hud_viewport(const D3D12DrawRecord* dr, int used_guest_vp, float 
     if (wide) return;
     const float k = s_res_sy, bw = (float)s_d3d.width * k;
     float off = (tw - bw) * 0.5f;
-    if (uw_hud_mode() == 2 && s_uw_cx >= 0.0f) {   /* edges: by which third of the 16:9 screen the draw sits in */
-        if (s_uw_cx < 0.4f * (float)s_d3d.width) off = 0.0f;
-        else if (s_uw_cx > 0.6f * (float)s_d3d.width) off = tw - bw;
-    }
     float gx = 0.0f, gy = 0.0f, gw = (float)s_d3d.width, gh = (float)s_d3d.height;
     if (used_guest_vp) { gx = (float)dr->vp_x; gy = (float)dr->vp_y; gw = (float)dr->vp_w; gh = (float)dr->vp_h; }
+    if (uw_hud_mode() == 2 && s_uw_cx >= 0.0f) {   /* edges: by which part of the 16:9 screen the draw sits in */
+        const float cx = gx + s_uw_cx * (gw / (float)s_d3d.width);
+        if (cx < 0.4f * (float)s_d3d.width) off = 0.0f;
+        else if (cx > 0.6f * (float)s_d3d.width) off = tw - bw;
+    }
     dvp->TopLeftX = off + gx * k; dvp->TopLeftY = gy * k;
     dvp->Width = gw * k;          dvp->Height = gh * k;
 }

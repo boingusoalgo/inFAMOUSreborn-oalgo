@@ -32,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 /* ---- little-endian word read (RPCS3-capture native order) --------------- */
 static u32 rd_le(const u8* p)
@@ -685,4 +686,113 @@ static int rsx_vp_decompile_impl(
     (void)n_flow_skipped;
     if (o.overflow) return -1;
     return instrs;
+}
+
+/* ---- CPU evaluation of the position output (v258 ultrawide HUD placement) ----
+ * Runs a branch-free program on one vertex and returns o[0] (clip-space HPOS), mirroring the HLSL the decompiler
+ * emits instruction by instruction (vec unit first, then the scalar unit). Programs with flow control, condition
+ * code tests, relative constant indexing or vertex texture reads are refused (-1): the caller falls back. */
+static float vpe_mul1(float a, float b) { return (a == 0.0f || b == 0.0f) ? 0.0f : a * b; }
+static void vpe_src(u32 src, int is_abs, const float (*v)[4], u32 input_src, const float (*c)[4], u32 const_src,
+                    const float (*r)[4], float out[4])
+{
+    const float* base;
+    static const float one[4] = { 0, 0, 0, 1 };
+    switch (src & 3) {
+    case 2:  base = v ? v[input_src & 15] : one; break;
+    case 3:  base = c[const_src & 511]; break;
+    default: base = r[(src >> 2) & 31]; break;
+    }
+    const u32 sw[4] = { (src >> 14) & 3, (src >> 12) & 3, (src >> 10) & 3, (src >> 8) & 3 };
+    const int neg = (src >> 16) & 1;
+    for (int i = 0; i < 4; i++) {
+        float x = base[sw[i]];
+        if (is_abs) x = fabsf(x);
+        out[i] = neg ? -x : x;
+    }
+}
+int rsx_vp_eval_hpos(const u8* ucode, u32 max_bytes, const float (*c)[4], const float (*v)[4], float hpos[4])
+{
+    if (!ucode || !c || !hpos) return -1;
+    float r[32][4], o0[4] = { 0, 0, 0, 1 };
+    memset(r, 0, sizeof r);
+    u32 off = 0; int n = 0;
+    while (off + 16 <= max_bytes && n < RSX_VP_MAX_INSTR) {
+        const u32 d0 = rd_le(ucode + off), d1 = rd_le(ucode + off + 4), d2 = rd_le(ucode + off + 8), d3 = rd_le(ucode + off + 12);
+        off += 16; n++;
+        const u32 vec_op = (d1 >> 22) & 0x1F, sca_op = (d1 >> 27) & 0x1F;
+        if (vp_is_flow(sca_op) || (d3 >> 1) & 1) return -1;                 /* flow / relative constants */
+        if (((d0 >> 13) & 1) && ((d0 >> 10) & 7) != 7) return -1;          /* condition-code test */
+        const u32 input_src = (d1 >> 8) & 0xF, const_src = (d1 >> 12) & 0x3FF;
+        const u32 src0 = ((d2 >> 23) & 0x1FF) | ((d1 & 0xFF) << 9), src1 = (d2 >> 6) & 0x1FFFF;
+        const u32 src2 = ((d3 >> 21) & 0x7FF) | ((d2 & 0x3F) << 11);
+        const int sat = (d0 >> 26) & 1, vec_result = (d0 >> 30) & 1;
+        const u32 dst_tmp = (d0 >> 15) & 0x3F, dst_out = (d3 >> 2) & 0x1F, sca_dst_tmp = (d3 >> 7) & 0x3F;
+        const int vm[4] = { (d3 >> 16) & 1, (d3 >> 15) & 1, (d3 >> 14) & 1, (d3 >> 13) & 1 };
+        const int sm[4] = { (d3 >> 20) & 1, (d3 >> 19) & 1, (d3 >> 18) & 1, (d3 >> 17) & 1 };
+        float A[4], B[4], C[4], R[4];
+        vpe_src(src0, (d0 >> 21) & 1, v, input_src, c, const_src, (const float (*)[4])r, A);
+        vpe_src(src1, (d0 >> 22) & 1, v, input_src, c, const_src, (const float (*)[4])r, B);
+        vpe_src(src2, (d0 >> 23) & 1, v, input_src, c, const_src, (const float (*)[4])r, C);
+        if ((vm[0] | vm[1] | vm[2] | vm[3]) && vec_op) {
+            int i;
+            switch (vec_op) {
+            case 0x01: memcpy(R, A, sizeof R); break;
+            case 0x02: for (i = 0; i < 4; i++) R[i] = vpe_mul1(A[i], B[i]); break;
+            case 0x03: for (i = 0; i < 4; i++) R[i] = A[i] + C[i]; break;
+            case 0x04: for (i = 0; i < 4; i++) R[i] = vpe_mul1(A[i], B[i]) + C[i]; break;
+            case 0x05: R[0] = vpe_mul1(A[0], B[0]) + vpe_mul1(A[1], B[1]) + vpe_mul1(A[2], B[2]); R[1] = R[2] = R[3] = R[0]; break;
+            case 0x06: R[0] = vpe_mul1(A[0], B[0]) + vpe_mul1(A[1], B[1]) + vpe_mul1(A[2], B[2]) + B[3]; R[1] = R[2] = R[3] = R[0]; break;
+            case 0x07: R[0] = vpe_mul1(A[0], B[0]) + vpe_mul1(A[1], B[1]) + vpe_mul1(A[2], B[2]) + vpe_mul1(A[3], B[3]); R[1] = R[2] = R[3] = R[0]; break;
+            case 0x08: R[0] = 1.0f; R[1] = A[1] * B[1]; R[2] = A[2]; R[3] = B[3]; break;
+            case 0x09: for (i = 0; i < 4; i++) R[i] = A[i] < B[i] ? A[i] : B[i]; break;
+            case 0x0A: for (i = 0; i < 4; i++) R[i] = A[i] > B[i] ? A[i] : B[i]; break;
+            case 0x0B: for (i = 0; i < 4; i++) R[i] = (float)(A[i] < B[i]); break;
+            case 0x0C: for (i = 0; i < 4; i++) R[i] = (float)(A[i] >= B[i]); break;
+            case 0x0D: goto vec_done;                                    /* ARL: only feeds relative indexing (refused) */
+            case 0x0E: for (i = 0; i < 4; i++) R[i] = A[i] - floorf(A[i]); break;
+            case 0x0F: for (i = 0; i < 4; i++) R[i] = floorf(A[i]); break;
+            case 0x10: for (i = 0; i < 4; i++) R[i] = (float)(A[i] == B[i]); break;
+            case 0x11: for (i = 0; i < 4; i++) R[i] = 0.0f; break;
+            case 0x12: for (i = 0; i < 4; i++) R[i] = (float)(A[i] > B[i]); break;
+            case 0x13: for (i = 0; i < 4; i++) R[i] = (float)(A[i] <= B[i]); break;
+            case 0x14: for (i = 0; i < 4; i++) R[i] = (float)(A[i] != B[i]); break;
+            case 0x15: for (i = 0; i < 4; i++) R[i] = 1.0f; break;
+            case 0x16: for (i = 0; i < 4; i++) R[i] = (float)((A[i] > 0) - (A[i] < 0)); break;
+            default: return -1;                                          /* TXL etc. */
+            }
+            if (sat) for (i = 0; i < 4; i++) R[i] = R[i] < 0 ? 0 : R[i] > 1 ? 1 : R[i];
+            for (i = 0; i < 4; i++) if (vm[i]) {
+                if (vec_result && dst_out == 0) o0[i] = R[i];
+                if (dst_tmp != 0x3F) r[dst_tmp & 31][i] = R[i];
+            }
+        }
+    vec_done:
+        if ((sm[0] | sm[1] | sm[2] | sm[3]) && sca_op) {
+            float s; int i;
+            switch (sca_op) {
+            case 0x01: memcpy(R, C, sizeof R); goto sca_store;
+            case 0x02: s = 1.0f / C[0]; break;
+            case 0x03: s = 1.0f / C[0]; if (s < 5.42101e-20f) s = 5.42101e-20f; if (s > 1.884467e19f) s = 1.884467e19f; break;
+            case 0x04: s = 1.0f / sqrtf(fmaxf(fabsf(C[0]), 1e-10f)); break;
+            case 0x05: case 0x0E: s = exp2f(C[0]); break;
+            case 0x06: case 0x0D: s = log2f(fmaxf(fabsf(C[0]), 1e-10f)); break;
+            case 0x0F: s = sinf(C[0]); break;
+            case 0x10: s = cosf(C[0]); break;
+            case 0x07: R[0] = 1.0f; R[1] = fmaxf(C[0], 0.0f);
+                       R[2] = C[0] > 0.0f ? exp2f(fminf(fmaxf(C[3], -127.996f), 127.996f) * log2f(fmaxf(C[1], 1e-10f))) : 0.0f;
+                       R[3] = 1.0f; goto sca_store;
+            default: return -1;
+            }
+            R[0] = R[1] = R[2] = R[3] = s;
+        sca_store:
+            if (sat) for (i = 0; i < 4; i++) R[i] = R[i] < 0 ? 0 : R[i] > 1 ? 1 : R[i];
+            for (i = 0; i < 4; i++) if (sm[i]) {
+                if (!vec_result && dst_out == 0) o0[i] = R[i];
+                if (sca_dst_tmp != 0x3F) r[sca_dst_tmp & 31][i] = R[i];
+            }
+        }
+        if (d3 & 1u) { memcpy(hpos, o0, sizeof o0); return 0; }
+    }
+    return -1;
 }
