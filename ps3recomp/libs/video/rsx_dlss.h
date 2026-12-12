@@ -37,6 +37,10 @@
  *      which presents a generated frame between every two real ones; off on menus, loading screens and videos.
  *      FSR_DLL_DIR=<dir> where amd_fidelityfx_loader_dx12.dll is (default: next to the exe, then
  *      ..\..\fsr-sdk\Kits\FidelityFX\signedbin).
+ *      FSR_FG=dlss (or DLSS_FG=1) NVIDIA DLSS frame generation instead of FSR's (rsx_sl.cpp, a build with the
+ *      Streamline SDK): same inputs; with DLSS / FSR upscaling, or alone (no upscaler, jitter or mip bias -- the game
+ *      image goes to frame generation as rendered).
+ *      FG_LATENCY=1 / FG_SHOT=<n>: frame generation measurement (rsx_fgprobe.cpp).
  */
 #ifndef RSX_DLSS_H
 #define RSX_DLSS_H

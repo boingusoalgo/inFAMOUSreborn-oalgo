@@ -537,8 +537,12 @@ static MItem s_mi[] = {
     { "UPSCALER",        "Upscaling",          1, 5, { "off", "fsr_native", "fsr_quality", "fsr_balanced", "fsr_performance" },
                                                      { "Off", "FSR Native AA", "FSR Quality", "FSR Balanced", "FSR Performance" } },
 #endif
-#ifdef PS3RECOMP_FFX
+#if defined(PS3RECOMP_FFX) && defined(PS3RECOMP_SL)
+    { "FSR_FG",          "Frame Generation",   1, 3, { "0", "1", "dlss" }, { "Off", "On (FSR)", "On (DLSS)" } },
+#elif defined(PS3RECOMP_FFX)
     { "FSR_FG",          "Frame Generation",   1, 2, { "0", "1" }, { "Off", "On (FSR)" } },
+#elif defined(PS3RECOMP_SL)
+    { "FSR_FG",          "Frame Generation",   1, 2, { "0", "dlss" }, { "Off", "On (DLSS)" } },   /* NVIDIA Streamline SDK: rsx_sl.cpp */
 #endif
     /* v243K (from PR #25): game language (dialogue, subtitles, HUD); cellSysutil.c + infamous_lang.h read PS3_LANG */
     { "PS3_LANG",        "Language",           1, 12, { "english", "british", "french", "german", "italian", "spanish", "dutch", "polish", "portuguese", "russian", "korean", "chinese_t" },

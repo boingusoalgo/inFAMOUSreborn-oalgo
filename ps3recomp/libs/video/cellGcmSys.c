@@ -118,6 +118,18 @@ static volatile int s_flip_pending = 0;
 #define GCM_FLIP_MARKER 0xFEAD0100u
 #define GCM_FLIP_NOTE 0xFEAE0100u     /* v62: see gcm_flip_note_into_fifo */
 volatile u32 g_gcm_fifo_flip_off = 0;
+/* Flip sequence numbers (frame ids for the PC latency markers, rsx_sl.cpp / rsx_dlss.cpp): g_gcm_flip_seq counts the
+ * guest's flip requests; the flip marker / note written into the command stream carries the low 5 bits of the request
+ * it belongs to (bits 3..7, beside the buffer id), and the drain rebuilds the full number of the flip it reached in
+ * g_gcm_fifo_flip_seq. Nothing else reads those bits. */
+volatile u32 g_gcm_flip_seq = 0;
+volatile u32 g_gcm_fifo_flip_seq = 0;
+#define GCM_FLIP_SEQ_BITS(seq) ((((u32)(seq)) & 31u) << 3)
+static void gcm_fifo_flip_seq_note(u32 w)
+{
+    const u32 s5 = (w >> 3) & 31u, prev = g_gcm_fifo_flip_seq;
+    g_gcm_fifo_flip_seq = prev + ((s5 - prev) & 31u);   /* the first number from prev on with these low bits */
+}
 /* ponytail: fixed headroom, far above one frame's commands (Simpsons ~10 KB);
  * derive it from the observed per-frame volume if a title outgrows it. */
 #define GCM_FLIP_WRAP_BYTES 0x40000u
@@ -1827,6 +1839,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
         if ((w & 0xFFFFFF00u) == GCM_FLIP_NOTE) {   /* v62: flip position marker (no-op for the RSX) */
             u32 id = w & 7u;
             if (s_display_buffer_set[id]) g_gcm_fifo_flip_off = s_display_buffers[id].offset;
+            gcm_fifo_flip_seq_note(w);
             { static int once = 0; if (!once) { once = 1;
                 fprintf(stderr, "[GCM] v62 ordered flips: first FIFO flip marker reached (buffer %u)%c", id, 10); } }
             s_fifo_getoff += 4;
@@ -1857,6 +1870,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  * guest-visible half of the request. */
                 s_current_display_buffer_id = w & 7u;
                 if (s_display_buffer_set[w & 7u]) g_gcm_fifo_flip_off = s_display_buffers[w & 7u].offset;   /* v62 */
+                gcm_fifo_flip_seq_note(w);
                 s_flip_pending = 1;
                 s_flip_request_count++; PS3CAP_FLIP_HOOK();
             } else {
@@ -2819,12 +2833,20 @@ static void gcm_flip_note_into_fifo(u32 bufferId)
                     ctx, cur, end, cur ? gcm_ea2io(cur) : 0u, 10); }
         return;
     }
-    vm_write32(cur, GCM_FLIP_NOTE | (bufferId & 7u));
+    vm_write32(cur, GCM_FLIP_NOTE | GCM_FLIP_SEQ_BITS(g_gcm_flip_seq + 1) | (bufferId & 7u));   /* + the request that follows */
     vm_write32(ctx + 8, cur + 4);
 }
 static s32 gcm_flip_request(u32 bufferId, int in_fifo)
 {
     hz_guest_flip();   /* v225A */
+    { const u32 seq = ++g_gcm_flip_seq;   /* this request's frame id */
+#ifdef PS3RECOMP_DLSS
+      extern void rsx_fglat_guest_flip(u32 seq); rsx_fglat_guest_flip(seq);   /* FG_LATENCY=1 timing (rsx_dlss.cpp) */
+#endif
+#ifdef PS3RECOMP_SL
+      extern void rsx_sl_guest_flip(u32 seq); rsx_sl_guest_flip(seq);   /* PC latency: simulation end / next start */
+#endif
+      (void)seq; }
     if (bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM && s_display_buffer_set[bufferId])
         g_gcm_last_flip_off = s_display_buffers[bufferId].offset;
     /* FRAME_DRAWS=1: primitive batches per frame. Prints "[world] FIRST BIG FRAME"
@@ -2955,7 +2977,7 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
     /* Never near the end: those bytes are the title's reserve before its
      * ring wraps, and the recycle above keys on them. */
     if (cur + 8 + GCM_RECYCLE_SLACK > end || gcm_ea2io(cur) == 0xFFFFFFFFu) return 0;
-    vm_write32(cur, GCM_FLIP_MARKER | bufferId);
+    vm_write32(cur, GCM_FLIP_MARKER | GCM_FLIP_SEQ_BITS(g_gcm_flip_seq + 1) | bufferId);   /* + the request that follows */
     /* Wrap here, on the guest thread, once the ring is nearly used -- what the
      * SDK's buffer-full callback does. Otherwise the drain thread recycles it
      * (see "recycled the title's own ring"), rewriting ctx->current and put

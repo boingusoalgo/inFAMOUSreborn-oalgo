@@ -92,13 +92,16 @@ to turn it off.
 
 ## DLSS and FSR (optional)
 
-The game can use NVIDIA DLSS / DLAA or AMD FSR for upscaling, and AMD FSR frame generation.
+The game can use NVIDIA DLSS / DLAA or AMD FSR for upscaling, and AMD FSR or NVIDIA DLSS frame generation.
 They are not included in the download because NVIDIA and AMD distribute their SDKs themselves,
 but both are free and take a few minutes to add.
 
 - **DLSS** needs an NVIDIA RTX graphics card.
 - **FSR** works on any modern GPU (NVIDIA, AMD or Intel). FSR 4 needs a Radeon RX 9000 card;
   other cards get FSR 3.1 automatically.
+- **DLSS frame generation** needs an NVIDIA RTX 40 or 50 series card and Windows' **Hardware-accelerated
+  GPU scheduling** turned on (Settings > System > Display > Graphics). It works with DLSS or FSR upscaling,
+  or on its own at native resolution.
 
 **1. Download the SDK(s) you want.** You need the **source code**, not a Windows or Linux demo.
 On the page, click the green **Code** button, then **Download ZIP**. If you go through the
@@ -108,6 +111,7 @@ Releases page instead, pick **Source code (zip)**, not the files with "demo" or 
 |---|---|---|
 | DLSS / DLAA | [github.com/NVIDIA/DLSS](https://github.com/NVIDIA/DLSS) | `dlss-sdk` |
 | FSR and frame generation | [github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) | `fsr-sdk` |
+| DLSS frame generation | [github.com/NVIDIA-RTX/Streamline](https://github.com/NVIDIA-RTX/Streamline) **Releases** page: `streamline-sdk-v2.x.x.zip` (not the source code zip) | `sl-sdk` |
 
 **2. Put the folder(s) in your inFamous install folder**, next to `infamous-recomp` and
 `ps3recomp`:
@@ -116,13 +120,14 @@ Releases page instead, pick **Source code (zip)**, not the files with "demo" or 
 inFamous\
   dlss-sdk\        <- contains include\ and lib\
   fsr-sdk\         <- contains Kits\
+  sl-sdk\          <- contains include\ and bin\
   infamous-recomp\
   ps3recomp\
   ...
 ```
 
 Make sure you don't end up with a folder inside a folder (`dlss-sdk\DLSS-main\include`).
-`include` (DLSS) or `Kits` (FSR) must be directly inside.
+`include` (DLSS, Streamline) or `Kits` (FSR) must be directly inside.
 
 **3. Rebuild the game once.** Open a Command Prompt in the install folder and run:
 
@@ -136,8 +141,9 @@ automatically, so you only do this once.
 
 **4. Turn it on in game:** pause, then **Settings**, then **Upscaling** (DLAA, DLSS Quality /
 Balanced / Performance, FSR Native AA / Quality / Balanced / Performance) and **Frame
-Generation**. The same options are in the launcher's options window. Upscaling and frame
-generation apply after a restart.
+Generation** (On (FSR) or On (DLSS)). The launcher's options window has the upscaling and FSR options.
+Upscaling and frame generation apply after a restart. Frame generation turns itself off in menus,
+loading screens and videos.
 
 If the **Upscaling** row is missing, the build didn't find the SDK: check the folder names and
 layout from step 2, then repeat step 3.

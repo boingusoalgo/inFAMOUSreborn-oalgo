@@ -35,6 +35,11 @@
 #include <dxgi1_6.h>
 #endif
 #include "rsx_dlss.h"
+#ifdef PS3RECOMP_SL
+#include "rsx_sl.h"
+#endif
+extern "C" int rsx_fglat_on(void);                       /* rsx_fgprobe.cpp (FG_LATENCY / FG_SHOT) */
+extern "C" void rsx_fglat_next_is_generated(int gen);
 
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "d3dcompiler.lib")
@@ -53,6 +58,8 @@ struct Cfg {
     float fsr_sharp = 0.0f;  /* FSR_SHARPNESS: FSR's own sharpening (RCAS), 0 off .. 1 */
     char fsr_ver[16] = {0};  /* FSR_VERSION: pick the FSR provider whose name contains this ("3.1", "4"), else the best */
     int fg = 0;              /* FSR_FG=1: AMD FSR frame generation (with DLSS or FSR upscaling) */
+    int sl_fg = 0;           /* FSR_FG=dlss / DLSS_FG=1: NVIDIA DLSS frame generation (rsx_sl.cpp) */
+    int fgonly = 0;          /* DLSS frame generation without an upscaler: the native image goes to it as is */
 };
 /* share of the output size each mode renders at: NVIDIA's ratios (DLSS_MODE) and AMD's (FSR_MODE: 1.5x/1.7x/2x/3x) */
 const float kModeRatio[5] = { 1.0f, 0.6667f, 0.58f, 0.5f, 0.3333f };
@@ -114,12 +121,27 @@ void cfg_load()
         if ((e = getenv("FSR_SHARPNESS")) && *e) { g.fsr_sharp = (float)atof(e); if (g.fsr_sharp < 0) g.fsr_sharp = 0; if (g.fsr_sharp > 1) g.fsr_sharp = 1; }
         if ((e = getenv("FSR_VERSION")) && *e) { strncpy(g.fsr_ver, e, sizeof g.fsr_ver - 1); }
     }
-    if ((e = getenv("FSR_FG")) && *e && *e != '0' && _stricmp(e, "off") != 0) g.fg = 1;
+    if ((e = getenv("FSR_FG")) && *e && *e != '0' && _stricmp(e, "off") != 0) {
+        if (!_stricmp(e, "dlss")) g.sl_fg = 1; else g.fg = 1;
+    }
+    if ((e = getenv("DLSS_FG")) && *e && *e != '0' && _stricmp(e, "off") != 0) g.sl_fg = 1;
+    if (g.sl_fg && g.fg) { g.fg = 0; fprintf(stderr, "[DLSS] DLSS_FG=1 and FSR_FG=1: DLSS frame generation, FSR's stays off%c", 10); }
+#ifndef PS3RECOMP_SL
+    if (g.sl_fg) { g.sl_fg = 0; fprintf(stderr, "[DLSS] DLSS frame generation asked for, but this build has no Streamline (no sl-sdk folder at build time) -- off%c", 10); }
+#endif
+    /* DLSS frame generation without DLSS / FSR upscaling: no upscaler, no jitter, no mip bias -- only its inputs */
+    if (g.sl_fg && !g.mode) { g.mode = 1; g.fgonly = 1; g.up = 0; g.jitter = 0; g.mipbias = 0.0f; g.mipbias_set = 1; }
 }
 
 /* ---------------------------------------------------------------- NGX state */
 ID3D12Device* s_dev = nullptr;
-int s_ngx_ok = 0, s_ffx_ok = 0, s_failed = 0;
+int s_ngx_ok = 0, s_ffx_ok = 0, s_fgo_ok = 0, s_failed = 0;   /* s_fgo_ok: frame generation inputs only (g.fgonly) */
+/* frame generation (FSR or DLSS): this frame's image before the HUD went on, output size */
+ID3D12Resource* s_hudless = nullptr;        /* copy of the upscaler's output before the HUD merge */
+D3D12_RESOURCE_STATES s_hudless_st = D3D12_RESOURCE_STATE_COPY_DEST;
+int s_hudless_ok = 0;                       /* s_hudless holds this frame's HUD-less image */
+ID3D12Resource* s_hl_cur = nullptr;         /* this frame's HUD-less image for DLSS-G (s_hudless, or s_in without upscaler) */
+float s_c2p[16]; int s_c2p_ok = 0;          /* this clip -> last frame's clip (camera motion), column vectors */
 #ifdef PS3RECOMP_NGX
 NVSDK_NGX_Parameter* s_params = nullptr;
 NVSDK_NGX_Handle* s_feature = nullptr;
@@ -135,9 +157,6 @@ ffxContext s_ffx = nullptr;
 /* frame generation: AMD's swap chain proxy (wraps the port's swap chain) + the generation context */
 ffxContext s_fg_sc = nullptr, s_fg = nullptr;
 IDXGISwapChain4* s_fg_swap = nullptr;
-ID3D12Resource* s_hudless = nullptr;        /* this frame's upscaled image before the HUD went on (output size) */
-D3D12_RESOURCE_STATES s_hudless_st = D3D12_RESOURCE_STATE_COPY_DEST;
-int s_hudless_ok = 0;                       /* s_hudless holds this frame's HUD-less image */
 uint64_t s_fg_frame = 0;
 float s_cam_pos[3] = {0, 0, 0};             /* the camera's position, summed from its per-frame moves */
 const char* s_fg_provider = "?";
@@ -811,8 +830,16 @@ void rsx_dlss_device_init(ID3D12Device* dev, uint32_t render_w, uint32_t render_
         s_jphases = ph > 64.0f ? 64u : ph < 16.0f ? 16u : (uint32_t)ceilf(ph);
     }
     if (g.probe) { s_pskip = g.probe; fprintf(stderr, "[DLSS] probe armed: frame after %d gameplay frames%c", g.probe, 10); }
-    if (!g.mode || !dev || s_ngx_ok || s_ffx_ok || s_failed) return;
+    if (!g.mode || !dev || s_ngx_ok || s_ffx_ok || s_fgo_ok || s_failed) return;
     s_dev = dev;
+    if (g.fgonly) {   /* DLSS frame generation without an upscaler */
+#ifdef PS3RECOMP_SL
+        if (!rsx_sl_dlssg_supported()) { fprintf(stderr, "[DLSS] DLSS frame generation unavailable -- its inputs stay off%c", 10); s_failed = 1; return; }
+#endif
+        s_fgo_ok = 1;
+        fprintf(stderr, "[DLSS] frame generation only (no upscaler, no jitter, no mip bias): %ux%u%c", s_render_w, s_render_h, 10);
+        return;
+    }
     if (g.backend) {
 #ifdef PS3RECOMP_FFX
         if (!ffx_load()) { fprintf(stderr, "[FSR] -- off%c", 10); s_failed = 1; return; }
@@ -866,7 +893,7 @@ void rsx_dlss_device_init(ID3D12Device* dev, uint32_t render_w, uint32_t render_
 #endif
 }
 
-int rsx_dlss_active(void) { return (s_ngx_ok || s_ffx_ok) && !s_failed; }
+int rsx_dlss_active(void) { return (s_ngx_ok || s_ffx_ok || s_fgo_ok) && !s_failed; }
 int rsx_dlss_upscaling(void) { return rsx_dlss_active() && upscaling(); }
 int rsx_dlss_probe_on(void) { cfg_load(); return g.probe && s_pstate < 2; }
 float rsx_dlss_mip_bias(void) { cfg_load(); return (g.mode && !s_failed) ? g.mipbias : 0.0f; }
@@ -1053,7 +1080,7 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
     s_zsnap = 0;
     ID3D12Resource* const zs = s_zcopy;
     if (!build_pipeline() || !ensure_resources()) { fail("DLSS resources", 0); return 0; }
-    if (!create_feature(cl)) return 0;
+    if (!g.fgonly && !create_feature(cl)) return 0;
 
     /* 1. colour: the pre-HUD scene (taken right after the composite) + the finished frame for the HUD merge; without
      *    that snapshot, the finished frame itself (the HUD then goes through DLSS too). DLAA takes the finished frame
@@ -1071,7 +1098,12 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
     } else {
         D3D12_RESOURCE_STATES bb_st = D3D12_RESOURCE_STATE_RENDER_TARGET;
         barrier(cl, bb, bb_st, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        if (merge) {
+        if (g.fgonly) {
+            if (!merge) {   /* no pre-HUD snapshot: frame generation gets the finished frame (HUD included) */
+                barrier(cl, s_in, s_in_st, D3D12_RESOURCE_STATE_COPY_DEST);
+                cl->CopyResource(s_in, bb);
+            }
+        } else if (merge) {
             barrier(cl, s_hud, s_hud_st, D3D12_RESOURCE_STATE_COPY_DEST);
             cl->CopyResource(s_hud, bb);
             barrier(cl, s_hud, s_hud_st, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -1111,6 +1143,9 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
             memcpy(k, inv, 64); memcpy(k + 16, pv, 64); mv_on = 1;
         }
     }
+    s_c2p_ok = mv_on;   /* clip -> last clip = pv * inverse(camera) */
+    if (mv_on) for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++)
+        s_c2p[r * 4 + c] = k[16 + r * 4 + 0] * k[0 * 4 + c] + k[16 + r * 4 + 1] * k[1 * 4 + c] + k[16 + r * 4 + 2] * k[2 * 4 + c] + k[16 + r * 4 + 3] * k[3 * 4 + c];
     k[32] = (float)w; k[33] = (float)h; k[34] = s_exec.jx; k[35] = s_exec.jy;
     k[36] = mv_on ? (g.mvfix ? 2.0f : 1.0f) : 0.0f; k[37] = (float)g.debug_mv; k[38] = s_prev_jx; k[39] = s_prev_jy;
     k[40] = (float)ow; k[41] = (float)oh;
@@ -1122,6 +1157,24 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
     barrier(cl, s_mv, s_mv_st, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     barrier(cl, s_dz, s_dz_st, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
+    if (g.fgonly) {   /* no upscaler: the back buffer stays as it is; frame generation gets depth, vectors, pre-HUD scene */
+        float dt0;
+        {   static LARGE_INTEGER f, t0; LARGE_INTEGER t; QueryPerformanceCounter(&t);
+            if (!f.QuadPart) QueryPerformanceFrequency(&f);
+            dt0 = t0.QuadPart ? (float)((double)(t.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart) : 16.6f;
+            t0 = t; }
+        s_hudless_ok = 0;
+        s_hl_cur = merge ? s_in : nullptr;   /* s_in: NON_PIXEL_SHADER_RESOURCE until the next frame */
+        barrier(cl, s_pdz, s_pdz_st, D3D12_RESOURCE_STATE_COPY_DEST);
+        barrier(cl, s_dz, s_dz_st, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cl->CopyResource(s_pdz, s_dz);
+        s_prev_jx = s_prev_jy = 0.0f;
+        s_last_reset = (s_hist_ok && !cut) ? 0 : 1; s_last_dt = dt0;
+        if (s_exec.cam_valid) { memcpy(s_prev_cam, s_exec.cam, 64); s_prev_cam_valid = 1; } else s_prev_cam_valid = 0;
+        s_hist_ok = 1;
+        { static int n = 0; if (n++ == 0) fprintf(stderr, "[DLSS] first frame-generation-only frame (%u scene draws, %ux%u)%c", s_exec.qualifying, w, h, 10); }
+        return 1;
+    }
     /* 3. the upscaler (DLSS or FSR): render size in, output size out. Both take motion vectors in render pixels,
      *    pointing from this frame to the last one, and the jitter in pixels as applied to the projection. */
     barrier(cl, s_out, s_out_st, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -1178,9 +1231,15 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
         }
     }
 #endif
+    s_hudless_ok = 0; s_hl_cur = nullptr;
+    int fg_wants_hudless = 0;
 #ifdef PS3RECOMP_FFX
-    s_hudless_ok = 0;
-    if (s_fg && merge) {   /* frame generation: the upscaled image before the HUD, so it can keep the HUD undistorted */
+    if (s_fg) fg_wants_hudless = 1;
+#endif
+#ifdef PS3RECOMP_SL
+    if (rsx_sl_fg_active()) fg_wants_hudless = 1;
+#endif
+    if (fg_wants_hudless && merge) {   /* frame generation: the upscaled image before the HUD, so it can keep the HUD undistorted */
         if (!s_hudless) {
             s_hudless = make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, ow, oh, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
             s_hudless_st = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -1192,9 +1251,9 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
             barrier(cl, s_hudless, s_hudless_st, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             barrier(cl, s_out, s_out_st, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             s_hudless_ok = 1;
+            s_hl_cur = s_hudless;
         }
     }
-#endif
     if (merge || g.debug_mv) bind_compute(cl, k);   /* the upscaler left its own heaps and state on the list */
     if (merge) {   /* 3b. the HUD back on top (output size; enlarged smoothly when upscaling) */
         cl->SetPipelineState(s_pso_merge);
@@ -1236,9 +1295,44 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
 
 #ifdef PS3RECOMP_FFX
 namespace {
+int s_fsr_fg_on = 0;   /* FSR generated a frame before this one goes out (fg_frame) */
 ffxReturnCode_t fg_dispatch(ffxDispatchDescFrameGeneration* params, void* ctx)
 {
     return p_ffxDispatch((ffxContext*)ctx, &params->header);
+}
+
+D3D12_RESOURCE_STATES dx_state(uint32_t s)
+{
+    switch (s) {
+    case FFX_API_RESOURCE_STATE_GENERIC_READ: return D3D12_RESOURCE_STATE_GENERIC_READ;
+    case FFX_API_RESOURCE_STATE_UNORDERED_ACCESS: return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    case FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ: return D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    case FFX_API_RESOURCE_STATE_COMPUTE_READ: return D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    case FFX_API_RESOURCE_STATE_PIXEL_READ: return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    case FFX_API_RESOURCE_STATE_COPY_SRC: return D3D12_RESOURCE_STATE_COPY_SOURCE;
+    case FFX_API_RESOURCE_STATE_COPY_DEST: return D3D12_RESOURCE_STATE_COPY_DEST;
+    case FFX_API_RESOURCE_STATE_RENDER_TARGET: return D3D12_RESOURCE_STATE_RENDER_TARGET;
+    case FFX_API_RESOURCE_STATE_COMMON: return D3D12_RESOURCE_STATE_COMMON;
+    default: return D3D12_RESOURCE_STATE_PRESENT;
+    }
+}
+/* FG_LATENCY / FG_SHOT: AMD's present callback, doing what its default one does without a UI texture (copy the frame
+ * to the output) and telling rsx_fgprobe.cpp whether the present that follows is a generated frame */
+ffxReturnCode_t fg_present_probe(ffxCallbackDescFrameGenerationPresent* p, void*)
+{
+    rsx_fglat_next_is_generated(p->isGeneratedFrame ? 1 : 0);
+    ID3D12GraphicsCommandList* cl = (ID3D12GraphicsCommandList*)p->commandList;
+    ID3D12Resource* bb = (ID3D12Resource*)p->currentBackBuffer.resource;
+    ID3D12Resource* out = (ID3D12Resource*)p->outputSwapChainBuffer.resource;
+    if (!cl || !out || !bb || bb == out) return FFX_API_RETURN_OK;
+    D3D12_RESOURCE_STATES bs = dx_state(p->currentBackBuffer.state), os = dx_state(p->outputSwapChainBuffer.state);
+    const D3D12_RESOURCE_STATES bs0 = bs, os0 = os;
+    barrier(cl, bb, bs, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    barrier(cl, out, os, D3D12_RESOURCE_STATE_COPY_DEST);
+    cl->CopyResource(out, bb);
+    barrier(cl, bb, bs, bs0);
+    barrier(cl, out, os, os0);
+    return FFX_API_RETURN_OK;
 }
 
 /* Once per presented frame, before Present: frame generation runs for gameplay frames the upscaler handled (it has
@@ -1257,6 +1351,8 @@ void fg_frame(ID3D12GraphicsCommandList* cl, int ran)
     if (on && s_hudless_ok) c.HUDLessColor = ffxApiGetResourceDX12(s_hudless, FFX_API_RESOURCE_STATE_COMPUTE_READ);
     c.generationRect.left = 0; c.generationRect.top = 0; c.generationRect.width = (int32_t)s_out_w; c.generationRect.height = (int32_t)s_out_h;
     c.frameID = s_fg_frame;
+    if (rsx_fglat_on()) { c.presentCallback = fg_present_probe; c.presentCallbackUserContext = nullptr; }
+    s_fsr_fg_on = on;
     ffxReturnCode_t r = p_ffxConfigure(&s_fg, &c.header);
     if (r != FFX_API_RETURN_OK) { static int n = 0; if (n++ < 5) fprintf(stderr, "[FSR] frame generation configure failed (%u)%c", (unsigned)r, 10); return; }
     if (!on) return;
@@ -1290,6 +1386,43 @@ void fg_frame(ID3D12GraphicsCommandList* cl, int ran)
     r = p_ffxDispatch(&s_fg, &d.header);
     if (r != FFX_API_RETURN_OK) { static int n = 0; if (n++ < 5) fprintf(stderr, "[FSR] frame generation prepare failed (%u)%c", (unsigned)r, 10); }
     { static int n = 0; if (n++ == 0) fprintf(stderr, "[FSR] frame generation running (%s, HUD-less image %s)%c", s_fg_provider, s_hudless_ok ? "yes" : "no", 10); }
+}
+} // namespace
+#endif
+
+#ifdef PS3RECOMP_SL
+namespace {
+float s_sl_cam_pos[3] = {0, 0, 0};
+/* DLSS-G (rsx_sl.cpp): this frame's depth, motion vectors, HUD-less image and camera, valid until Present */
+void sl_frame(ID3D12GraphicsCommandList* cl, int ran)
+{
+    if (!rsx_sl_fg_active()) return;
+    rsx_sl_frame_in in = {};
+    in.on = ran && s_dz && s_mv && s_exec.cam_valid;
+    if (in.on) {
+        barrier(cl, s_dz, s_dz_st, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        barrier(cl, s_mv, s_mv_st, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        in.depth = s_dz; in.mvec = s_mv; in.hudless = s_hl_cur;
+        in.depth_state = in.mvec_state = in.hudless_state = (uint32_t)D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        in.render_w = s_render_w; in.render_h = s_render_h; in.out_w = s_out_w; in.out_h = s_out_h;
+        memcpy(in.cam, s_exec.cam, 64);
+        static const float id[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+        memcpy(in.clip_to_prev, s_c2p_ok ? s_c2p : id, 64);
+        in.jitter_x = g.jsign * s_exec.jx; in.jitter_y = g.jsign * s_exec.jy;
+        in.near_p = 10.0f; in.far_p = 100000.0f; in.fov_v = 1.0f;
+        cam_planes(s_exec.cam, &in.near_p, &in.far_p, &in.fov_v);
+        if (s_exec.delta_valid) for (int i = 0; i < 3; i++) s_sl_cam_pos[i] += s_exec.delta[i];
+        for (int i = 0; i < 3; i++) in.cam_pos[i] = s_sl_cam_pos[i];
+        const float* m = s_exec.cam;   /* camera axes from the camera matrix rows (right, up, forward), as for FSR */
+        const float* rows[3] = { m, m + 4, m + 12 };
+        float* outs[3] = { in.cam_right, in.cam_up, in.cam_fwd };
+        for (int k = 0; k < 3; k++) {
+            const float l = sqrtf(rows[k][0] * rows[k][0] + rows[k][1] * rows[k][1] + rows[k][2] * rows[k][2]);
+            for (int i = 0; i < 3; i++) outs[k][i] = l > 1e-9f ? rows[k][i] / l : 0.0f;
+        }
+        in.reset = s_last_reset || !s_c2p_ok;
+    }
+    rsx_sl_frame_inputs(cl, &in);
 }
 } // namespace
 #endif
@@ -1373,5 +1506,17 @@ extern "C" void rsx_dlss_frame_end(ID3D12GraphicsCommandList* cl, ID3D12Resource
     s_fsnap = 0;
 #ifdef PS3RECOMP_FFX
     fg_frame(cl, ran);
+#endif
+#ifdef PS3RECOMP_SL
+    sl_frame(cl, ran);
+#endif
+}
+
+extern "C" int rsx_dlss_fsr_fg_on(void)
+{
+#ifdef PS3RECOMP_FFX
+    return s_fsr_fg_on;
+#else
+    return 0;
 #endif
 }

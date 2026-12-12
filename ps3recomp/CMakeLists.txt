@@ -67,6 +67,13 @@ endif()
 # (FSR=1) when the AMD FSR SDK is (fsr-sdk/Kits/FidelityFX: headers; its signed DLLs are loaded at run time).
 set(PS3RECOMP_DLSS_SDK "${CMAKE_CURRENT_SOURCE_DIR}/../dlss-sdk" CACHE PATH "NVIDIA DLSS SDK folder (optional)")
 set(PS3RECOMP_FSR_SDK "${CMAKE_CURRENT_SOURCE_DIR}/../fsr-sdk" CACHE PATH "AMD FSR SDK folder (optional)")
+# NVIDIA DLSS frame generation (libs/video/rsx_sl.cpp, FSR_FG=dlss at run time) when the NVIDIA Streamline SDK is next
+# to the checkout (sl-sdk/include: headers only; its signed DLLs in sl-sdk/bin/x64 are loaded at run time).
+set(PS3RECOMP_SL_SDK "${CMAKE_CURRENT_SOURCE_DIR}/../sl-sdk" CACHE PATH "NVIDIA Streamline SDK folder (optional)")
+set(_ps3recomp_sl OFF)
+if(WIN32 AND EXISTS "${PS3RECOMP_SL_SDK}/include/sl.h" AND EXISTS "${PS3RECOMP_SL_SDK}/include/sl_dlss_g.h")
+    set(_ps3recomp_sl ON)
+endif()
 set(_ps3recomp_ngx OFF)
 set(_ps3recomp_ffx OFF)
 if(WIN32 AND EXISTS "${PS3RECOMP_DLSS_SDK}/include/nvsdk_ngx.h"
@@ -77,9 +84,13 @@ if(WIN32 AND EXISTS "${PS3RECOMP_FSR_SDK}/Kits/FidelityFX/upscalers/include/ffx_
     set(_ps3recomp_ffx ON)
 endif()
 set(_ps3recomp_dlss OFF)
-if(_ps3recomp_ngx OR _ps3recomp_ffx)
+if(_ps3recomp_ngx OR _ps3recomp_ffx OR _ps3recomp_sl)
     set(_ps3recomp_dlss ON)
-    list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_dlss.cpp")
+    list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_dlss.cpp"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_fgprobe.cpp")
+endif()
+if(_ps3recomp_sl)
+    list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_sl.cpp")
 endif()
 # cellAtrac decodes with FFmpeg's ATRAC3plus decoder as extracted by PPSSPP
 # (LGPL-2.1, kept separate in third_party/at3_standalone -- see its README).
@@ -135,6 +146,13 @@ if(_ps3recomp_ffx)
     message(STATUS "  FSR:          ON (${PS3RECOMP_FSR_SDK})")
 else()
     message(STATUS "  FSR:          off (no AMD FSR SDK in ${PS3RECOMP_FSR_SDK})")
+endif()
+if(_ps3recomp_sl)
+    target_include_directories(ps3recomp_runtime PRIVATE "${PS3RECOMP_SL_SDK}/include")
+    target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_SL=1)
+    message(STATUS "  DLSS FG:      ON (${PS3RECOMP_SL_SDK})")
+else()
+    message(STATUS "  DLSS FG:      off (no NVIDIA Streamline SDK in ${PS3RECOMP_SL_SDK})")
 endif()
 
 if(_ps3recomp_sdl3)

@@ -27,6 +27,14 @@
 #include "rsx_getenv_cache.h"   /* cached getenv() for hot paths (2026-10-04) */
 #ifdef PS3RECOMP_DLSS
 #include "rsx_dlss.h"           /* optional NVIDIA DLAA (DLSS=1), rsx_dlss.cpp */
+#ifdef PS3RECOMP_SL
+#include "rsx_sl.h"             /* optional NVIDIA DLSS frame generation through Streamline, rsx_sl.cpp */
+#endif
+#ifdef PS3RECOMP_DLSS
+extern void rsx_fglat_hook_swapchain(void* native);          /* rsx_fgprobe.cpp: FG_LATENCY / FG_SHOT (debug) */
+extern void rsx_fglat_app_present(u32 frame, int fg_on);
+extern int  rsx_dlss_fsr_fg_on(void);
+#endif
 /* v243K: per-draw DLSS bookkeeping only when DLSS / FSR (or its probe) is configured -> with it off the FIFO thread
  * runs exactly the pre-PR path (no qualify test, no draw-info fill, no zeta-vote map, VCB_DEDUP identity unchanged). */
 static int dlss_hooks_on(void) { static int on = -1; if (on < 0) on = rsx_dlss_hooks_on(); return on; }
@@ -673,6 +681,9 @@ static int s_par_prev = 1;   /* parity of the frame handed off before the curren
 static D3D12DrawRecord* s_rf_draws = s_draw_buf[0];
 static u32 s_rf_count = 0, s_rf_frame_no = 0;
 static int s_rf_parity = 0, s_rf_present = 1;
+/* frame id of the batch on the render thread: the guest flip that ends its frame (cellGcmSys.c g_gcm_fifo_flip_seq) --
+ * the PC latency markers (rsx_sl.cpp) and FG_LATENCY use it. s_rf_submit_open: a frame's first batch went out. */
+static u32 s_rf_frame_id = 0; static int s_rf_submit_open = 0, s_rf_fg_on = 0;
 static u32 s_rf_flip_off = 0;
 static HANDLE s_rf_gpuidle_ev = NULL;
 static void rf_set_title(const char* t);
@@ -1287,6 +1298,9 @@ static u32    s_lock_n  = 0;
 
 static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+#ifdef PS3RECOMP_SL
+    if (msg >= WM_USER) rsx_sl_window_message(msg);   /* PC latency ping (Streamline's registered message) */
+#endif
     switch (msg) {
     case WM_SETCURSOR: {   /* v150: hide the pointer while cellPad's mouse-look owns it */
         extern volatile int g_pad_mouse_captured;
@@ -1443,6 +1457,9 @@ static int init_d3d12(u32 width, u32 height)
         }
     }
 
+#ifdef PS3RECOMP_SL
+    rsx_sl_init();   /* DLSS frame generation asked for: Streamline starts before the factory / swap chain exist */
+#endif
     /* Create DXGI factory */
     IDXGIFactory4* factory = NULL;
     hr = CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&factory);
@@ -1502,6 +1519,10 @@ static int init_d3d12(u32 width, u32 height)
     /* Create command queue */
     D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
     queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+#ifdef PS3RECOMP_SL
+    hr = (HRESULT)rsx_sl_create_queue(s_d3d.device, &queue_desc, (void**)&s_d3d.cmd_queue);   /* through Streamline's device proxy */
+    if (hr == (HRESULT)-1)
+#endif
     hr = s_d3d.device->lpVtbl->CreateCommandQueue(
         s_d3d.device, &queue_desc, &IID_ID3D12CommandQueue, (void**)&s_d3d.cmd_queue);
     if (FAILED(hr)) {
@@ -1539,6 +1560,9 @@ static int init_d3d12(u32 width, u32 height)
       fprintf(stderr, "[D3D12] v209 tearing / variable refresh present: %s%c", s_tearing_ok ? "supported" : "off", 10); }
 
     IDXGISwapChain1* swap_chain1 = NULL;
+#ifdef PS3RECOMP_SL
+    rsx_sl_upgrade_factory((void**)&factory);   /* DLSS-G: the swap chain comes from Streamline's factory proxy */
+#endif
     hr = factory->lpVtbl->CreateSwapChainForHwnd(
         factory, (IUnknown*)s_d3d.cmd_queue,
         s_d3d.hwnd, &sc_desc, NULL, NULL, &swap_chain1);
@@ -1563,7 +1587,15 @@ static int init_d3d12(u32 width, u32 height)
 
     s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
 
+#ifdef PS3RECOMP_SL
+    rsx_sl_swapchain_ready(BBW, BBH);
+#endif
 #ifdef PS3RECOMP_DLSS
+    { void* nat = (void*)s_d3d.swap_chain;   /* FG_LATENCY / FG_SHOT: hooks on the native swap chain (before FSR's wrap) */
+#ifdef PS3RECOMP_SL
+      nat = rsx_sl_native(nat);
+#endif
+      rsx_fglat_hook_swapchain(nat); }
     /* FSR_FG=1: AMD FSR frame generation replaces the swap chain with its proxy (which presents real + generated frames) */
     { const int fgw = rsx_dlss_wrap_swapchain((void**)&s_d3d.swap_chain, s_d3d.cmd_queue);
       if (fgw < 0) { printf("[D3D12] ERROR: no swap chain left after the frame generation wrap\n"); return -1; }
@@ -9596,6 +9628,9 @@ static void render_frame_exec(void)
     double _rf0 = perf_on() ? perf_now() : 0.0;
     rft_start();
     u32 fi = s_d3d.frame_index;
+#ifdef PS3RECOMP_SL
+    if (!s_rf_submit_open) { s_rf_submit_open = 1; rsx_sl_render_start(s_rf_frame_id); }   /* PC latency: render submit start */
+#endif
 
     /* Drain the GPU before touching shared upload resources (vp_vb vertices,
      * vp_cb constants, per-frame texture staging): the previous frame's draws
@@ -11464,6 +11499,14 @@ skip_dump_consider: ;
       RSX_D3D12_CPU_HEAP_START(s_d3d.rtv_heap)(s_d3d.rtv_heap, &uh);
       uh.ptr += fi * s_d3d.rtv_descriptor_size;
       uiov_render(s_d3d.device, s_d3d.cmd_list, uh, BBW, BBH, DXGI_FORMAT_R8G8B8A8_UNORM, s_d3d.hwnd); }
+#ifdef PS3RECOMP_DLSS
+    s_rf_fg_on = 0;
+    if (s_rf_present) s_rf_fg_on = rsx_dlss_fsr_fg_on();
+#endif
+#ifdef PS3RECOMP_SL
+    if (s_rf_present) { extern volatile int g_uiov_menu_open;   /* DLSS-G: UI alpha (HUD + overlay), on/off for this frame */
+        if (rsx_sl_after_overlay(s_d3d.cmd_list, s_d3d.render_targets[fi], g_uiov_menu_open)) s_rf_fg_on = 1; }
+#endif
     int dumping = (s_d3d.dump_frames_left > 0 && s_d3d.readback_buf
                    && s_d3d.dump_skip_left == 0);
     { static int mind2 = -1;
@@ -11546,6 +11589,9 @@ skip_dump_consider: ;
     ID3D12CommandList* cmd_lists[] = {(ID3D12CommandList*)s_d3d.cmd_list};
     s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, cmd_lists);
     rft_mark(RFT_SUBMIT);
+#ifdef PS3RECOMP_SL
+    if (s_rf_present) { rsx_sl_render_end(s_rf_frame_id); s_rf_submit_open = 0; }   /* PC latency: render submit end */
+#endif
 
     /* D3D12_IQ=1: drain the debug layer's message queue after submitting the
      * frame. The legacy (is_vp=0) DrawInstanced path silently produced ZERO
@@ -11823,7 +11869,16 @@ skip_dump_consider: ;
     rft_mark(RFT_TAIL2);
     if (s_rf_present)
         { const UINT si = present_sync_interval();
+#ifdef PS3RECOMP_DLSS
+          rsx_fglat_app_present(s_rf_frame_id, s_rf_fg_on);
+#endif
+#ifdef PS3RECOMP_SL
+          rsx_sl_present_start(s_rf_frame_id);
+#endif
           const HRESULT ph = s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, si, (si == 0 && s_tearing_ok) ? DXGI_PRESENT_ALLOW_TEARING : 0); /* v209 tearing; v30e: PRESENT_VSYNC (default 0) */   /* skipped for an offscreen-only batch */
+#ifdef PS3RECOMP_SL
+          rsx_sl_present_end(s_rf_frame_id);
+#endif
           if (FAILED(ph)) d3d12_present_failed(ph); }
     rft_mark(RFT_PRESENT);
 
@@ -12003,6 +12058,8 @@ static void render_frame(void)
 #ifdef PS3RECOMP_DLSS
     rsx_dlss_handoff(s_present_this_frame);   /* this batch's jitter/camera -> the render thread; next frame's jitter */
 #endif
+    { extern volatile u32 g_gcm_fifo_flip_seq;   /* the flip the drain reached ends a presented batch's frame; earlier batches belong to the next */
+      s_rf_frame_id = s_present_this_frame ? g_gcm_fifo_flip_seq : g_gcm_fifo_flip_seq + 1u; }
     if (s_present_this_frame) { s_split_recs = 0; s_split_disp = 0; s_fs_pres_tick = GetTickCount64(); }   /* v103A */
     { extern volatile u32 g_gcm_last_flip_off; extern volatile u32 g_gcm_fifo_flip_off;
       /* v62: the flip the FIFO has executed up to (marker), not the PPU's latest request */
@@ -16368,6 +16425,9 @@ void rsx_d3d12_backend_shutdown(void)
         if (s_d3d.render_targets[i]) s_d3d.render_targets[i]->lpVtbl->Release(s_d3d.render_targets[i]);
     }
     if (s_d3d.rtv_heap) s_d3d.rtv_heap->lpVtbl->Release(s_d3d.rtv_heap);
+#ifdef PS3RECOMP_SL
+    rsx_sl_shutdown();   /* before the swap chain, queue and device go */
+#endif
     if (s_d3d.swap_chain) s_d3d.swap_chain->lpVtbl->Release(s_d3d.swap_chain);
     if (s_d3d.cmd_queue) s_d3d.cmd_queue->lpVtbl->Release(s_d3d.cmd_queue);
     if (s_d3d.device) s_d3d.device->lpVtbl->Release(s_d3d.device);
