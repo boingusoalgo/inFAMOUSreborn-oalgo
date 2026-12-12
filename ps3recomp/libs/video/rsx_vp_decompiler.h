@@ -34,10 +34,22 @@ typedef struct rsx_vp_input_analysis {
  * is zero and input_mask is 0xFFFF when an unsupported opcode/control-flow
  * construct makes the result unsafe to narrow.  Returns the instruction
  * count, or -1 for invalid/non-terminated input. */
-/* v258: run a branch-free program on one vertex on the CPU and return o[0] (clip-space position). c = the 512
- * constants, v = the 16 inputs. Returns 0, or -1 for programs it does not model (flow, CC tests, relative
- * constant indexing, TXL). */
-int rsx_vp_eval_hpos(const u8* ucode, u32 max_bytes, const float (*c)[4], const float (*v)[4], float hpos[4]);
+/* v258: the instructions of a program that feed o[0] (clip-space position), for running just that part on the CPU.
+ * build returns 1 and fills the slice, or 0 for programs it does not model (flow control, condition-code tests or
+ * vertex texture reads on the position path, or a path longer than RSX_VP_SLICE_MAX). eval runs it on one vertex:
+ * c = the 512 constants, v = the 16 inputs (only those in in_mask are read); returns 0 on success. */
+#define RSX_VP_SLICE_MAX 96
+typedef struct rsx_vp_pos_slice {
+    int ok;
+    u32 n;                       /* live instructions */
+    u32 in_mask;                 /* inputs the position path reads */
+    u32 crel;                    /* reads constants through an address register */
+    u32 cuse[16];                /* constants read directly (bit per index) */
+    u16 ins[RSX_VP_SLICE_MAX];   /* instruction numbers, in program order */
+    u8  fl[RSX_VP_SLICE_MAX];    /* bit0 = vec unit live, bit1 = scalar unit live */
+} rsx_vp_pos_slice;
+int rsx_vp_pos_slice_build(const u8* ucode, u32 max_bytes, rsx_vp_pos_slice* sl);
+int rsx_vp_pos_slice_eval(const u8* ucode, const rsx_vp_pos_slice* sl, const float (*c)[4], const float (*v)[4], float hpos[4]);
 
 int rsx_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
                           rsx_vp_input_analysis* analysis);
