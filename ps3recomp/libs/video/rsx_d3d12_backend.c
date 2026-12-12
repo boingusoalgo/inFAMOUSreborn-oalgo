@@ -11809,8 +11809,8 @@ skip_dump_consider: ;
         if (f5x && !f5x_was) { g_lodx_f5_off = !g_lodx_f5_off;
             fprintf(stderr, "[LODX] F5 -> draw-distance scale %s%c", g_lodx_f5_off ? "OFF (original pop-in)" : "ON", 10); }
         f5x_was = f5x; }
-      { /* v258 ultrawide probe (debug): ASPECT_DUMP_AT="frame,frame" writes memdump\\dump_NNN.bin of guest main memory
-         * (EA < 0x40000000) at those frame counts, to find the camera's aspect/projection offline. ASPECT_POKE="ea=float;.."
+      { /* v258 ultrawide probe (debug): ASPECT_DUMP_AT="frame,frame" writes memdump\\dump_NNN.bin of guest memory
+         * (EA < ASPECT_DUMP_LIM, default all) at those frame counts, to find the camera's aspect/projection offline. ASPECT_POKE="ea=float;.."
          * stores big-endian floats at those guest addresses every frame from ASPECT_POKE_FROM (default 600) on: tests a
          * candidate without a rebuild. Logs [ASPECTPROBE]. */
         static int init = 0, ndump = 0, npoke = 0; static u64 dumps[8]; static u32 pea[16]; static float pv[16]; static u64 pfrom = 600;
@@ -11829,7 +11829,8 @@ skip_dump_consider: ;
                 for (int k = 0; k < 0x70 && n < 480; k += 4) { u32 x = ((u32)b[k] << 24) | ((u32)b[k+1] << 16) | ((u32)b[k+2] << 8) | b[k+3]; float f; memcpy(&f, &x, 4);
                     n += snprintf(line + n, sizeof line - n, " %08X(%g)", x, f); }
                 fprintf(stderr, "[ASPECTPROBE] frame %llu cull block 0x008E40F0:%s%c", (unsigned long long)fc, line, 10); }
-            ps3_guest_memdump_lim(0x40000000ull); }
+            { const char* le = getenv("ASPECT_DUMP_LIM");   /* default: all guest memory (main + heaps + local) */
+              ps3_guest_memdump_lim(le ? strtoull(le, NULL, 0) : 0x100000000ull); } }
         if (vm_base && npoke && fc >= pfrom) for (int i = 0; i < npoke; i++) {
             u32 x; memcpy(&x, &pv[i], 4); uint8_t* b = vm_base + pea[i];
             b[0] = x >> 24; b[1] = x >> 16; b[2] = x >> 8; b[3] = x; }
