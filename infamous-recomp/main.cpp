@@ -34,6 +34,7 @@
 #include <sys/mman.h>
 #endif
 #include "ppu_recomp.h"
+#include "infamous_ultrawide.h"   /* v258 */
 
 /* The Win32 names -- Sleep, GetTickCount64, CreateThread, InterlockedIncrement,
  * VirtualAlloc, the scalar typedefs -- from one place. On Windows this is a
@@ -1012,6 +1013,7 @@ int main(int argc, char** argv)
     printf("[boot] VFS root: %s\n", ppu_vfs_root);
 
     ppu_recomp_register();   /* lifted function table -> address map */
+    uwcam::install();        /* v258 hor+ camera on ultrawide outputs (infamous_ultrawide.h) */
     ps3_load_prx_modules();  /* this game's lifted system PRX, if it has any */
     ppu_hle_init();          /* firmware import NID -> HLE handlers */
     ppu_sysprx_register();   /* boot-critical CRT */

@@ -24,6 +24,9 @@ static u8  s_resolution_id  = CELL_VIDEO_OUT_RESOLUTION_720;
 static u8  s_color_format   = CELL_VIDEO_OUT_BUFFER_COLOR_FORMAT_X8R8G8B8;
 static u8  s_aspect         = CELL_VIDEO_OUT_ASPECT_16_9;
 static u32 s_pitch          = 1280 * 4;
+/* v258: (output aspect) / (16:9) of the host render size (RESOLUTION=3440x1440 -> 1.344). Set by the video backend
+ * at init (rsx_d3d12_backend.c); title code reads it to widen its camera (hor+). Here so every backend links it. */
+float g_rsx_uw_k = 1.0f;
 
 static void get_resolution_wh(u32 resId, u16* w, u16* h);
 

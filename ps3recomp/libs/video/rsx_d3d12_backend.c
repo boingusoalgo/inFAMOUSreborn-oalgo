@@ -620,7 +620,7 @@ static u32   s_bbw = 0, s_bbh = 0;
  * centre 16:9 (see uw_hud_*). */
 static float s_res_sx = 1.0f, s_res_sy = 1.0f, s_uw_k = 1.0f;
 static int   s_res_on = 0;
-float rsx_output_aspect_k(void) { return s_uw_k; }
+extern float g_rsx_uw_k;   /* cellVideoOut.c: s_uw_k for title code (camera hor+) */
 /* RBW x RBH = the internal render size (s_bbw: render targets, depth, the display buffer); BBW x BBH = the swap
  * chain / window / overlay size -- the same (there is no upscaling). */
 #define RBW (s_bbw ? s_bbw : s_d3d.width)
@@ -16408,6 +16408,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
         if (!s_res_on) { s_bbw = width; s_bbh = height; s_res_scale = s_res_sx = s_res_sy = 1.0f; }
         s_uw_k = ((float)s_bbw * (float)height) / ((float)s_bbh * (float)width);
         if (s_uw_k < 1.0f + 1e-3f) s_uw_k = 1.0f;
+        g_rsx_uw_k = s_uw_k;
         fprintf(stderr, "[RES] v258 internal resolution %ux%u (scale %.3f x %.3f, aspect %.4f = 16:9 x %.4f, guest %ux%u)%c",
                 s_bbw, s_bbh, s_res_sx, s_res_sy, (double)s_bbw / s_bbh, s_uw_k, width, height, 10);
     }
