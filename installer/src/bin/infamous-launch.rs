@@ -259,7 +259,8 @@ const DISPLAY: &[Row] = &[
 const FRAME_GEN_BOTH: Row = Row {
     key: "FRAME_GEN",
     label: "Frame Generation",
-    hint: "DLSS frame generation needs an RTX 40 or 50 series card; AMD FSR works on any modern GPU.",
+    hint:
+        "DLSS frame generation needs an RTX 40 or 50 series card; AMD FSR works on any modern GPU.",
     vals: &["off", "dlss", "fsr"],
     names: &["Off", "On (DLSS)", "On (FSR)"],
     fallback: 0,
