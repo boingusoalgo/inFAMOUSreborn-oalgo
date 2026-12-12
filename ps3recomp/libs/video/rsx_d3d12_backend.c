@@ -259,7 +259,7 @@ typedef struct {
     /* v258 ultrawide HUD: where this display-buffer draw lands on screen, worked out at record time (uw_record_classify).
      * Valid only when uw_stamp == s_frame_no. uw_cls: 0 unknown, 1 HUD element, 2 covers the screen, 3 in the world
      * (perspective), 4 / 5 bleeds off the left / right screen edge. uw_cx: 0 unknown, else 1 + centre x as a 0..65534 fraction of the draw's viewport.
-     * uw_an: Screen Edges anchor of the group of touching HUD pieces this draw belongs to (0 none: by its own centre, 1 left, 2 centre, 3 right). */
+     * uw_an: Screen Edges anchor (0 none: by its centre, 1 left, 2 centre, 3 right), see uw_cl_anchor. */
     u32 uw_stamp; u16 uw_cx; u8 uw_cls; u8 uw_an;
 } D3D12DrawRecord;
 
@@ -7363,72 +7363,19 @@ static u32 uw_guest_index(const rsx_state* st, u32 pos)
     if (((st->index_array_dma >> 4) & 0xF) == 1) { const u8* q = p + (u64)pos * 2; return ((u32)q[0] << 8) | q[1]; }
     u32 w; memcpy(&w, p + (u64)pos * 4, 4); return __builtin_bswap32(w);
 }
-/* Screen Edges groups. A HUD element made of several pieces (the ring plus an energy bar that grows across the
- * screen) must move as ONE thing: placed piece by piece, a long bar would break where it crosses 40 % / 60 % of the
- * width. Pieces drawn by the same vertex program whose screen boxes touch are merged into a group (box union), and the
- * group is anchored by its margins to the two screen edges. The groups of the frame just finished place the draws of
- * the next one (the HUD moves slowly, and every draw of a frame must agree), all on the FIFO thread.
- * Boxes are fractions of the 16:9 guest screen. UW_HUD_GROUP=0 turns it off (each piece by its own centre). */
-#define UW_CL_MAX 64
-typedef struct { float x0, x1, y0, y1; int kind; u8 an; } UwCluster;
-static UwCluster s_uw_cl_cur[UW_CL_MAX], s_uw_cl_prev[UW_CL_MAX];
-static int s_uw_cl_ncur = 0, s_uw_cl_nprev = 0;
-#define UW_CL_GAP 0.015f
-static int uw_cl_touch(const UwCluster* c, float x0, float x1, float y0, float y1)
-{
-    return x0 <= c->x1 + UW_CL_GAP && x1 >= c->x0 - UW_CL_GAP && y0 <= c->y1 + UW_CL_GAP && y1 >= c->y0 - UW_CL_GAP;
-}
+/* Screen Edges anchor of one HUD piece, from the margins of its screen box (fractions of the 16:9 guest screen) to
+ * the two screen edges: a piece clearly nearer one edge goes with that edge, so an energy bar that grows from a corner
+ * stays attached to it however long it gets (placed by its centre it would let go once the centre passes 40 % of the
+ * width). Returns 1 left, 2 centre, 3 right. Grouping everything that touches was tried (hud10) and does NOT work: the
+ * generic sprite program draws ring, minimap, reticle and screen-wide quads, which chain into one screen-wide group. */
 static u8 uw_cl_anchor(float x0, float x1)
 {
     const float ml = x0 < 0.0f ? 0.0f : x0, mr = x1 > 1.0f ? 0.0f : 1.0f - x1;   /* margins to the left / right edge */
     const float lo = ml < mr ? ml : mr, hi = ml < mr ? mr : ml;
-    /* about as far from both edges -> centred (for a small piece: centre within 40..60 %, the single-piece rule);
-     * unless it sits right at one edge and clearly further from the other (a long bar growing from a corner) */
-    if (hi - lo < 0.2f && !(lo < 0.15f && hi >= 2.0f * lo + 0.05f)) return 2;
+    /* about as far from both edges -> centred (for a small piece: centre within 40..60 % of the width);
+     * unless it starts right at one edge and ends visibly further from the other (a long bar from a corner) */
+    if (hi - lo < 0.2f && !(lo < 0.12f && hi >= lo + 0.06f)) return 2;
     return ml < mr ? 1 : 3;
-}
-static void uw_cl_add(int kind, float x0, float x1, float y0, float y1)
-{
-    int i = -1;
-    for (int j = 0; j < s_uw_cl_ncur; j++)
-        if (s_uw_cl_cur[j].kind == kind && uw_cl_touch(&s_uw_cl_cur[j], x0, x1, y0, y1)) { i = j; break; }
-    if (i < 0) {
-        if (s_uw_cl_ncur >= UW_CL_MAX) return;
-        UwCluster* c = &s_uw_cl_cur[s_uw_cl_ncur++];
-        c->x0 = x0; c->x1 = x1; c->y0 = y0; c->y1 = y1; c->kind = kind; c->an = 0;
-        return;
-    }
-    UwCluster* c = &s_uw_cl_cur[i];
-    if (x0 >= c->x0 && x1 <= c->x1 && y0 >= c->y0 && y1 <= c->y1) return;   /* inside: nothing grows */
-    if (x0 < c->x0) c->x0 = x0; if (x1 > c->x1) c->x1 = x1; if (y0 < c->y0) c->y0 = y0; if (y1 > c->y1) c->y1 = y1;
-    for (int again = 1; again; ) {   /* the grown box may now touch other groups */
-        again = 0;
-        for (int j = 0; j < s_uw_cl_ncur; j++) {
-            if (j == i || s_uw_cl_cur[j].kind != kind || !uw_cl_touch(c, s_uw_cl_cur[j].x0, s_uw_cl_cur[j].x1, s_uw_cl_cur[j].y0, s_uw_cl_cur[j].y1)) continue;
-            const UwCluster o = s_uw_cl_cur[j];
-            if (o.x0 < c->x0) c->x0 = o.x0; if (o.x1 > c->x1) c->x1 = o.x1; if (o.y0 < c->y0) c->y0 = o.y0; if (o.y1 > c->y1) c->y1 = o.y1;
-            const int last = --s_uw_cl_ncur;
-            if (j != last) { s_uw_cl_cur[j] = s_uw_cl_cur[last]; if (i == last) { i = j; c = &s_uw_cl_cur[i]; } }
-            again = 1; break;
-        }
-    }
-}
-static void uw_cl_frame_end(int log)
-{
-    for (int j = 0; j < s_uw_cl_ncur; j++) s_uw_cl_cur[j].an = uw_cl_anchor(s_uw_cl_cur[j].x0, s_uw_cl_cur[j].x1);
-    if (log) {
-        static u32 seen[256]; static int nseen = 0;
-        for (int j = 0; j < s_uw_cl_ncur; j++) {
-            const UwCluster* c = &s_uw_cl_cur[j];
-            const u32 key = ((u32)c->kind << 24) ^ ((u32)(c->x0 * 50.0f + 64.0f) << 16) ^ ((u32)(c->x1 * 50.0f + 64.0f) << 8) ^ ((u32)(c->y0 * 25.0f + 32.0f) << 2) ^ c->an;
-            int found = 0; for (int i = 0; i < nseen; i++) if (seen[i] == key) { found = 1; break; }
-            if (!found && nseen < 256) { seen[nseen++] = key;
-                fprintf(stderr, "[UWSIG] group vs=%d x %.3f..%.3f y %.3f..%.3f -> %s%c", c->kind, c->x0, c->x1, c->y0, c->y1,
-                        c->an == 1 ? "LEFT" : c->an == 3 ? "RIGHT" : "CENTRE", 10); }
-        }
-    }
-    memcpy(s_uw_cl_prev, s_uw_cl_cur, sizeof(UwCluster) * (size_t)s_uw_cl_ncur);
-    s_uw_cl_nprev = s_uw_cl_ncur; s_uw_cl_ncur = 0;
 }
 static void uw_record_classify(D3D12DrawRecord* dr, const rsx_state* st, int indexed, u32 first, u32 count)
 {
@@ -7439,7 +7386,7 @@ static void uw_record_classify(D3D12DrawRecord* dr, const rsx_state* st, int ind
     if (!uw_hud_mode() && !sig) return;   /* stretched layout: nothing to place */
     /* cost guard + report: a scene drawn straight to the display buffer would be thousands of draws */
     static u32 s_fr = 0, s_nfr = 0, s_rep = 0; static u64 s_n = 0, s_skip = 0; static double s_t = 0.0;
-    if (s_fr != s_frame_no) { s_fr = s_frame_no; s_nfr = 0; uw_cl_frame_end(sig); }
+    if (s_fr != s_frame_no) { s_fr = s_frame_no; s_nfr = 0; }
     if (++s_nfr > 1500u) { s_skip++; return; }
     const double t0 = perf_now();
     VPVSEntry* ve = (dr->vs_idx >= 0 && dr->vs_idx < s_d3d.vp_vs_n) ? &s_d3d.vp_vs[dr->vs_idx] : NULL;
@@ -7499,6 +7446,7 @@ static void uw_record_classify(D3D12DrawRecord* dr, const rsx_state* st, int ind
     }
     const float gw = (float)s_d3d.width, gh = (float)s_d3d.height;
     int cls = 1; float u = -1.0f;   /* u: centre x as a fraction of the viewport, < 0 unknown */
+    u8 an = 0;                      /* Screen Edges anchor (1 left, 2 centre, 3 right) */
     if (ok) {
         if (fabsf(w0 - 1.0f) > 0.01f || fabsf(w1 - 1.0f) > 0.01f) cls = 3;
         else if (nx0 <= -0.9f && nx1 >= 0.9f && ny0 <= -0.9f && ny1 >= 0.9f) cls = 2;
@@ -7513,18 +7461,13 @@ static void uw_record_classify(D3D12DrawRecord* dr, const rsx_state* st, int ind
         else {
             const float a0 = nx0 < -1.0f ? -1.0f : nx0 > 1.0f ? 1.0f : nx0, a1 = nx1 > 1.0f ? 1.0f : nx1 < -1.0f ? -1.0f : nx1;
             u = ((a0 + a1) * 0.5f + 1.0f) * 0.5f;
-            static int grp = -1;
+            static int grp = -1;   /* UW_HUD_GROUP=0: by the centre only, as before */
             if (grp < 0) { const char* e = getenv("UW_HUD_GROUP"); grp = (e && *e == '0') ? 0 : 1; }
-            if (grp) {   /* box on the 16:9 guest screen -> this frame's groups; anchor from last frame's */
-                const float b0 = ny0 < -1.0f ? -1.0f : ny0 > 1.0f ? 1.0f : ny0, b1 = ny1 > 1.0f ? 1.0f : ny1 < -1.0f ? -1.0f : ny1;
-                float fx0 = (a0 + 1.0f) * 0.5f, fx1 = (a1 + 1.0f) * 0.5f, fy0 = (b0 + 1.0f) * 0.5f, fy1 = (b1 + 1.0f) * 0.5f;
-                if (dr->vp_w && dr->vp_h) {
-                    fx0 = ((float)dr->vp_x + fx0 * (float)dr->vp_w) / gw; fx1 = ((float)dr->vp_x + fx1 * (float)dr->vp_w) / gw;
-                    fy0 = ((float)dr->vp_y + fy0 * (float)dr->vp_h) / gh; fy1 = ((float)dr->vp_y + fy1 * (float)dr->vp_h) / gh;
-                }
-                for (int j = 0; j < s_uw_cl_nprev; j++)
-                    if (s_uw_cl_prev[j].kind == dr->vs_idx && uw_cl_touch(&s_uw_cl_prev[j], fx0, fx1, fy0, fy1)) { dr->uw_an = s_uw_cl_prev[j].an; break; }
-                uw_cl_add(dr->vs_idx, fx0, fx1, fy0, fy1);
+            if (grp) {
+                float fx0 = (a0 + 1.0f) * 0.5f, fx1 = (a1 + 1.0f) * 0.5f;
+                if (dr->vp_w) { fx0 = ((float)dr->vp_x + fx0 * (float)dr->vp_w) / gw; fx1 = ((float)dr->vp_x + fx1 * (float)dr->vp_w) / gw; }
+                an = uw_cl_anchor(fx0, fx1);
+                dr->uw_an = an;
             }
         }
     } else if (rawok) {
@@ -7548,14 +7491,15 @@ static void uw_record_classify(D3D12DrawRecord* dr, const rsx_state* st, int ind
         static u32 seen[4096]; static int nseen = 0;
         const u32 zone = u < 0.0f ? 3u : u < 0.4f ? 0u : u > 0.6f ? 2u : 1u;
         const u32 key = (count * 40503u) ^ (dr->tex[0].raw << 7) ^ ((u32)dr->vs_idx << 20) ^
-                        ((u32)(cls + 4 * ok + 8 * indexed) << 27) ^ (zone << 13) ^ ((u32)dr->uw_an << 15);
+                        ((u32)(cls + 4 * ok + 8 * indexed) << 27) ^ (zone << 13) ^ ((u32)an << 15);
         int found = 0; for (int i = 0; i < nseen; i++) if (seen[i] == key) { found = 1; break; }
         if (!found && nseen < 4096) { seen[nseen++] = key;
             fprintf(stderr, "[UWSIG] f%u %s fp=0x%X vs=%d n=%u first=%u blend=%d tex0=0x%X %ux%u vp=(%u,%u %ux%u) raw x %.4g..%.4g y %.4g..%.4g |z| %.4g "
-                    "%s x %.3f..%.3f y %.3f..%.3f w %.4g..%.4g -> %s cx=%.3f group=%d%c",
+                    "%s x %.3f..%.3f y %.3f..%.3f w %.4g..%.4g -> %s cx=%.3f%s%c",
                     s_frame_no, indexed ? "idx" : "arr", dr->fp_addr, dr->vs_idx, count, first, dr->blend, dr->tex[0].raw, dr->tex[0].w, dr->tex[0].h,
                     dr->vp_x, dr->vp_y, dr->vp_w, dr->vp_h, x0, x1, y0, y1, za, !ok ? "ndc(none)" : sl->ok == 2 ? "ndc(interp)" : "ndc(slice)", nx0, nx1, ny0, ny1, w0, w1,
-                    cls == 2 ? "WIDE (covers screen / full-width strip)" : cls == 3 ? "WIDE (world)" : cls == 4 ? "LEFT EDGE" : cls == 5 ? "RIGHT EDGE" : cls == 1 ? "HUD" : "unknown", u, dr->uw_an, 10); }
+                    cls == 2 ? "WIDE (covers screen / full-width strip)" : cls == 3 ? "WIDE (world)" : cls == 4 ? "LEFT EDGE" : cls == 5 ? "RIGHT EDGE" : cls == 1 ? "HUD" : "unknown", u,
+                    an == 1 ? " LEFT" : an == 2 ? " CENTRE" : an == 3 ? " RIGHT" : "", 10); }
     }
 }
 /* Replay side: the viewport of a display-buffer draw on an output wider than 16:9. */
@@ -7587,7 +7531,7 @@ static void uw_hud_viewport(const D3D12DrawRecord* dr, int used_guest_vp, float 
     if (used_guest_vp) { gx = (float)dr->vp_x; gy = (float)dr->vp_y; gw = (float)dr->vp_w; gh = (float)dr->vp_h; }
     if (fs && known && dr->uw_cls == 4) off = 0.0f;              /* bleeds off the left edge */
     else if (fs && known && dr->uw_cls == 5) off = tw - bw;      /* ... the right edge */
-    else if (mode == 2 && known && dr->uw_an) {   /* Screen Edges: with the group of touching pieces it belongs to */
+    else if (mode == 2 && known && dr->uw_an) {   /* Screen Edges: by the margins of its box to the two edges */
         if (dr->uw_an == 1) off = 0.0f; else if (dr->uw_an == 3) off = tw - bw;
     }
     else if (mode == 2 && known && dr->uw_cx) {   /* ... or alone, by which part of the 16:9 screen it sits in */
