@@ -306,7 +306,7 @@ exclude = [
   "infamous-recomp/_*/", "infamous-recomp/gamedata*/", "**/savedata*/",
   "infamous-recomp/*.cmd", "infamous-recomp/tools/*.cmd", "infamous-recomp/tools/v242b/",
   "infamous-recomp/settings.ini", "infamous-recomp/memcmd*", "infamous-recomp/good", "**/*.out",
-  "installer/launcher-preview.png",
+  "installer/launcher-preview*.png",
 ]
 keep = [
   "installer/pgo/infamous.profdata",
