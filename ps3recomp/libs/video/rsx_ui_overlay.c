@@ -525,24 +525,14 @@ static MItem s_mi[] = {
     { "SHADOWS",         "Shadows",            1, 2, { "1", "0" }, { "On", "Off" } },
     { "TEX_ANISO",       "Texture Filtering",  1, 5, { "-1", "0", "4", "8", "16" }, { "Game Default", "Bilinear", "4x Anisotropic", "8x Anisotropic", "16x Anisotropic" } },
     { "TEX_MIPS",        "Mipmaps",            1, 2, { "1", "0" }, { "On", "Off" } },
-    /* v243K (from PR #25): DLSS / FSR upscaling and FSR frame generation -- rows exist only in a build made with the
-     * NVIDIA DLSS SDK (PS3RECOMP_NGX) and/or the AMD FSR SDK (PS3RECOMP_FFX); rsx_dlss.cpp reads UPSCALER / FSR_FG. */
-#if defined(PS3RECOMP_NGX) && defined(PS3RECOMP_FFX)
-    { "UPSCALER",        "Upscaling",          1, 9, { "off", "dlaa", "dlss_quality", "dlss_balanced", "dlss_performance", "fsr_native", "fsr_quality", "fsr_balanced", "fsr_performance" },
-                                                     { "Off", "NVIDIA DLAA", "DLSS Quality", "DLSS Balanced", "DLSS Performance", "FSR Native AA", "FSR Quality", "FSR Balanced", "FSR Performance" } },
-#elif defined(PS3RECOMP_NGX)
-    { "UPSCALER",        "Upscaling",          1, 5, { "off", "dlaa", "dlss_quality", "dlss_balanced", "dlss_performance" },
-                                                     { "Off", "NVIDIA DLAA", "DLSS Quality", "DLSS Balanced", "DLSS Performance" } },
-#elif defined(PS3RECOMP_FFX)
-    { "UPSCALER",        "Upscaling",          1, 5, { "off", "fsr_native", "fsr_quality", "fsr_balanced", "fsr_performance" },
-                                                     { "Off", "FSR Native AA", "FSR Quality", "FSR Balanced", "FSR Performance" } },
-#endif
-#if defined(PS3RECOMP_FFX) && defined(PS3RECOMP_SL)
-    { "FSR_FG",          "Frame Generation",   1, 3, { "0", "1", "dlss" }, { "Off", "On (FSR)", "On (DLSS)" } },
-#elif defined(PS3RECOMP_FFX)
-    { "FSR_FG",          "Frame Generation",   1, 2, { "0", "1" }, { "Off", "On (FSR)" } },
+    /* Frame generation (no upscaling): the row exists only in a build made with the NVIDIA Streamline SDK
+     * (PS3RECOMP_SL, DLSS frame generation) and/or the AMD FSR SDK (PS3RECOMP_FFX); rsx_dlss.cpp reads FRAME_GEN. */
+#if defined(PS3RECOMP_SL) && defined(PS3RECOMP_FFX)
+    { "FRAME_GEN",       "Frame Generation",   1, 3, { "off", "dlss", "fsr" }, { "Off", "On (DLSS)", "On (FSR)" } },
 #elif defined(PS3RECOMP_SL)
-    { "FSR_FG",          "Frame Generation",   1, 2, { "0", "dlss" }, { "Off", "On (DLSS)" } },   /* NVIDIA Streamline SDK: rsx_sl.cpp */
+    { "FRAME_GEN",       "Frame Generation",   1, 2, { "off", "dlss" }, { "Off", "On (DLSS)" } },
+#elif defined(PS3RECOMP_FFX)
+    { "FRAME_GEN",       "Frame Generation",   1, 2, { "off", "fsr" }, { "Off", "On (FSR)" } },
 #endif
     /* v243K (from PR #25): game language (dialogue, subtitles, HUD); cellSysutil.c + infamous_lang.h read PS3_LANG */
     { "PS3_LANG",        "Language",           1, 12, { "english", "british", "french", "german", "italian", "spanish", "dutch", "polish", "portuguese", "russian", "korean", "chinese_t" },

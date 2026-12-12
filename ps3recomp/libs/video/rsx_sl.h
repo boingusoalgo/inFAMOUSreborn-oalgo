@@ -1,7 +1,7 @@
 /* NVIDIA DLSS Frame Generation through NVIDIA Streamline -- rsx_sl.cpp.
  *
  * Built when the Streamline SDK sits next to the checkout (sl-sdk/include/sl.h; see CMakeLists.txt), which defines
- * PS3RECOMP_SL. Off unless asked for: FSR_FG=dlss (in-game Settings menu > Frame Generation > On (DLSS)) or DLSS_FG=1.
+ * PS3RECOMP_SL. Off unless asked for: FRAME_GEN=dlss (in-game Settings menu > Frame Generation > On (DLSS)).
  * Nothing from the SDK is linked: sl.interposer.dll is loaded at run time (after its NVIDIA signature is checked) from
  * next to the exe, else ..\..\sl-sdk\bin\x64 (SL_DLL_DIR overrides), and the plugins (sl.common, sl.dlss_g, sl.reflex,
  * sl.pcl + nvngx_dlssg.dll) from the same folder.
@@ -9,20 +9,22 @@
  * Streamline is set up with manual hooking: the port keeps its native device, queue lists and resources; only the
  * swap chain creation (DXGI factory proxy) and the command queue creation (device proxy) go through Streamline, and
  * the swap chain the port presents with is Streamline's proxy. DLSS-G 2x then presents a generated frame between
- * every two real ones. Its inputs come from rsx_dlss.cpp (the same scene depth, camera motion vectors and HUD-less
- * image DLSS / FSR use), with or without an upscaler; the UI alpha is the difference between the presented frame and
+ * every two real ones. Its inputs come from rsx_dlss.cpp (scene depth, camera motion vectors, HUD-less image and
+ * camera, at the game's own resolution -- there is no upscaler); the UI alpha is the difference between the presented frame and
  * the HUD-less image, so the game's HUD and the port's overlay both count as UI.
  *
  * sl.reflex and sl.pcl are loaded because DLSS-G needs them, and get the PC latency markers every frame:
  *   simulation start / end   guest main thread, at each flip request (cellGcmSys.c)
  *   render submit start / end the render thread, from the first replay of a presented frame to its ExecuteCommandLists
  *   present start / end      around Present
- * Reflex low-latency mode stays OFF (slReflexSleep is still called, as Streamline requires; it does not wait then).
+ * Reflex low-latency mode is ON while DLSS-G is (DLSS-G refuses to run without it; SL_REFLEX=0/1/2 overrides:
+ * off / low latency / low latency + boost).
  * The frame id of a presented frame is the sequence number of the flip that ends it: cellGcmSys.c puts it into the
  * flip marker it writes into the command stream, and the FIFO drain reads it back (g_gcm_fifo_flip_seq).
  *
- * Env: DLSS_FG=1 (or FSR_FG=dlss) on. DLSS_FG_UIRECOMP=0 no UI recomposition. DLSS_FG_STATS=1 every 5 s:
+ * Env: FRAME_GEN=dlss on. DLSS_FG_UIRECOMP=0 no UI recomposition. DLSS_FG_STATS=1 every 5 s:
  *      presented / real frames and the Reflex latency report (sim start -> GPU render end, ms) in stderr.
+ *      DLSS_FG_TRACE=1 (debug): per-frame DLSS-G state around every change, in stderr.
  *      SL_LOG=verbose Streamline's verbose log. SL_DLL_DIR=<dir> where sl.interposer.dll is.
  */
 #ifndef RSX_SL_H

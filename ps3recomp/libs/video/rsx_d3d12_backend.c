@@ -26,7 +26,7 @@
 #include <stdlib.h>
 #include "rsx_getenv_cache.h"   /* cached getenv() for hot paths (2026-10-04) */
 #ifdef PS3RECOMP_DLSS
-#include "rsx_dlss.h"           /* optional NVIDIA DLAA (DLSS=1), rsx_dlss.cpp */
+#include "rsx_dlss.h"           /* optional frame generation inputs (FRAME_GEN=dlss|fsr), rsx_dlss.cpp */
 #ifdef PS3RECOMP_SL
 #include "rsx_sl.h"             /* optional NVIDIA DLSS frame generation through Streamline, rsx_sl.cpp */
 #endif
@@ -35,7 +35,7 @@ extern void rsx_fglat_hook_swapchain(void* native);          /* rsx_fgprobe.cpp:
 extern void rsx_fglat_app_present(u32 frame, int fg_on);
 extern int  rsx_dlss_fsr_fg_on(void);
 #endif
-/* v243K: per-draw DLSS bookkeeping only when DLSS / FSR (or its probe) is configured -> with it off the FIFO thread
+/* v243K: per-draw camera bookkeeping only when frame generation (or its probe) is configured -> with it off the FIFO thread
  * runs exactly the pre-PR path (no qualify test, no draw-info fill, no zeta-vote map, VCB_DEDUP identity unchanged). */
 static int dlss_hooks_on(void) { static int on = -1; if (on < 0) on = rsx_dlss_hooks_on(); return on; }
 #endif
@@ -613,14 +613,12 @@ static D3D12State s_d3d;
  * attachment allocation and the per-draw viewport already go through. */
 static float s_res_scale = 1.0f;
 static u32   s_bbw = 0, s_bbh = 0;
-/* DLSS upscaling renders below the output size: RBW x RBH = the internal render size (s_bbw: render targets, depth,
- * the display buffer), BBW x BBH = the swap chain / window / overlay size (s_outw while upscaling, else the same). */
-static u32   s_outw = 0, s_outh = 0;
-static float s_out_scale = 1.0f;
+/* RBW x RBH = the internal render size (s_bbw: render targets, depth, the display buffer); BBW x BBH = the swap
+ * chain / window / overlay size -- the same (there is no upscaling). */
 #define RBW (s_bbw ? s_bbw : s_d3d.width)
 #define RBH (s_bbh ? s_bbh : s_d3d.height)
-#define BBW (s_outw ? s_outw : RBW)
-#define BBH (s_outh ? s_outh : RBH)
+#define BBW RBW
+#define BBH RBH
 static void res_scale_dims(u32* w, u32* h)
 {
     if (s_res_scale > 1.0f && s_bbw && *w == s_d3d.width && *h == s_d3d.height) { *w = s_bbw; *h = s_bbh; }
@@ -859,9 +857,6 @@ static int samp_table_get(const u32* keys)
                 UINT na = amap[(k >> 16) & 7u];
                 if (fa == 0) na = 1; else if (fa > 0 && (UINT)fa > na) na = (UINT)fa;
                 if (lb && mip) sd.MipLODBias = (float)(int)(signed char)(u8)((k >> 19) & 0xFFu) / 16.0f;
-#ifdef PS3RECOMP_DLSS
-                if (mip) sd.MipLODBias += rsx_dlss_mip_bias();   /* DLAA: NVIDIA's negative texture LOD bias */
-#endif
                 if (na > 1 && mag && mn && mip == 2) {
                     sd.Filter = D3D12_FILTER_ANISOTROPIC;
                     sd.MaxAnisotropy = na;
@@ -1532,11 +1527,7 @@ static int init_d3d12(u32 width, u32 height)
     }
 
 #ifdef PS3RECOMP_DLSS
-    rsx_dlss_device_init(s_d3d.device, RBW, RBH, BBW, BBH);   /* DLSS=1: start NGX (no-op otherwise) */
-    if (s_outw && !rsx_dlss_active()) {   /* upscaling asked for, but no DLSS here: render at the full size after all */
-        s_bbw = s_outw; s_bbh = s_outh; s_res_scale = s_out_scale; s_outw = s_outh = 0;
-        fprintf(stderr, "[RES] DLSS unavailable: rendering at the output size %ux%u%c", s_bbw, s_bbh, 10);
-    }
+    rsx_dlss_device_init(s_d3d.device, RBW, RBH);   /* FRAME_GEN=dlss|fsr: can it run (no-op otherwise) */
 #endif
 
     /* Create swap chain */
@@ -1596,7 +1587,7 @@ static int init_d3d12(u32 width, u32 height)
       nat = rsx_sl_native(nat);
 #endif
       rsx_fglat_hook_swapchain(nat); }
-    /* FSR_FG=1: AMD FSR frame generation replaces the swap chain with its proxy (which presents real + generated frames) */
+    /* FRAME_GEN=fsr: AMD FSR frame generation replaces the swap chain with its proxy (which presents real + generated frames) */
     { const int fgw = rsx_dlss_wrap_swapchain((void**)&s_d3d.swap_chain, s_d3d.cmd_queue);
       if (fgw < 0) { printf("[D3D12] ERROR: no swap chain left after the frame generation wrap\n"); return -1; }
       if (fgw > 0) s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain); }
@@ -7705,8 +7696,8 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
         }
     }
 #ifdef PS3RECOMP_DLSS
-    /* DLAA: does this draw rasterize the main scene (full-size target + depth, depth test on)? Such draws get the
-     * frame's sub-pixel jitter in the epilogue below, so it is part of the VCB_DEDUP identity. */
+    /* Frame generation: does this draw rasterize the main scene (full-size target + depth, depth test on)? Its camera
+     * constants are tracked; kept in the VCB_DEDUP identity so the same draws reach rsx_dlss_note_draw as before. */
     const int dlss_q = (dr && dlss_hooks_on()) ? rsx_dlss_draw_qualifies(st->depth_test_enable, dr->zeta_off, dr->zw, dr->zh, dr->rt_off,
                                                     dr->rt_w, dr->rt_h, dr->vp_w, dr->vp_h, s_d3d.width, s_d3d.height) : 0;
 #else
@@ -7723,7 +7714,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
         static int dd = -1;
         static u32 s_vcb_slot = 0, s_vcb_frame = 0xFFFFFFFFu; static int s_vcb_par = -1, s_vcb_vs = -9;
         static const void* s_vcb_ve = NULL; static u32 s_vcb_hash = 0; static float s_vcb_z[4]; static u64 s_vcb_hit = 0, s_vcb_full = 0; static u32 s_vcb_rep = 0;
-        static int s_vcb_dq = -1;   /* DLAA jitter flag of the last full slot */
+        static int s_vcb_dq = -1;   /* main-scene flag of the last full slot */
         if (s_vcb_cmp < 0) { const char* c = getenv("VCB_CMP"); s_vcb_cmp = (c && *c == '1') ? 1 : 0; }
         if (dd < 0) { const char* e = getenv("VCB_DEDUP"); dd = (e && *e == '0') ? 0 : 1;
             if (getenv("VP_MVP") || getenv("RSX_DBG_CB") || getenv("DBG_ZOOM") || getenv("VPC_DUMP_FP") || getenv("VPC_DUMP_VS") ||
@@ -7879,7 +7870,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                vpx[0] = k; vpx[1] = k; vpx[4] = -ux * k; vpx[5] = -uy * k; } }
 
 #ifdef PS3RECOMP_DLSS
-    if (dr && dlss_hooks_on()) {   /* DLAA: camera tracking / probe see the unjittered epilogue, then the scene draws get the jitter */
+    if (dr && dlss_hooks_on()) {   /* frame generation: camera tracking / probe see the draw's epilogue */
         const VPVSEntry* dve = (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) ? &s_d3d.vp_vs[vs_idx] : NULL;
         rsx_dlss_draw_info di;
         di.frame = s_frame_no; di.rec_index = slot; di.vs_idx = vs_idx; di.vs_hash = dve ? dve->hash : 0;
@@ -7894,7 +7885,6 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
         di.posoffset[0] = vpx[4]; di.posoffset[1] = vpx[5]; di.posoffset[2] = vpx[6];
         di.guest_w = s_d3d.width; di.guest_h = s_d3d.height;
         rsx_dlss_note_draw(&di, dlss_q);
-        if (dlss_q) rsx_dlss_jitter_ndc(&vpx[4], &vpx[5]);
     }
 #endif
     memcpy(dst + RSX_MAX_VERTEX_CONSTANTS * 16, vpl, sizeof vpl);   /* v257: one write into the constant slot */
@@ -10715,7 +10705,7 @@ static void render_frame_exec(void)
             int seen_small_vp = 0, captured = 0;
             gq_mark(GQ_VPBEGIN);   /* v199 */
 #ifdef PS3RECOMP_DLSS
-            const u32 dlss_last_scene = rsx_dlss_exec_last_scene_draw();   /* DLAA: copy the scene depth after this draw */
+            const u32 dlss_last_scene = rsx_dlss_exec_last_scene_draw();   /* frame generation: copy the scene depth after this draw */
             const u32 dlss_composite = rsx_dlss_exec_composite_draw();     /* ... and the HUD-less image after this one */
 #endif
             for (u32 d = 0; d < s_rf_count && d < MAX_DRAWS; d++) {
@@ -11148,7 +11138,7 @@ static void render_frame_exec(void)
                     }
                 }
 #ifdef PS3RECOMP_DLSS
-                if (d == dlss_last_scene && cur_zs >= 0 && s_zs[cur_zs].res) {   /* scene complete: its depth for DLAA */
+                if (d == dlss_last_scene && cur_zs >= 0 && s_zs[cur_zs].res) {   /* scene complete: its depth for frame generation */
                     u32 zst = (u32)s_zs[cur_zs].st;
                     rsx_dlss_capture_depth(s_d3d.cmd_list, s_zs[cur_zs].res, &zst);
                     s_zs[cur_zs].st = (D3D12_RESOURCE_STATES)zst;
@@ -11240,14 +11230,6 @@ static void render_frame_exec(void)
             if (last_disp_slot >= 0 && s_d3d.off_rt[last_disp_slot].res &&
                 s_d3d.off_rt[last_disp_slot].w == RBW && s_d3d.off_rt[last_disp_slot].h == RBH &&
                 s_d3d.off_rt[last_disp_slot].dxgi == (u32)DXGI_FORMAT_R8G8B8A8_UNORM) {
-#ifdef PS3RECOMP_DLSS
-              if (rsx_dlss_upscaling()) {   /* DLSS upscaling: the display buffer (render size) goes to DLSS, which fills the backbuffer */
-                  off_rt_transition(last_disp_slot, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                  rsx_dlss_capture_finished(s_d3d.cmd_list, s_d3d.off_rt[last_disp_slot].res);
-                  off_rt_transition(last_disp_slot, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-                  cur_rt = 0x7FFF;   /* force the backbuffer rebind below */
-              } else
-#endif
               {
                 off_rt_transition(last_disp_slot, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 D3D12_RESOURCE_BARRIER bb = {0};
@@ -11269,7 +11251,7 @@ static void render_frame_exec(void)
                 { static int _n = 0; if ((_n < 3 && _n++ < 3))
                     fprintf(stderr, "[DISPRT] presented display buffer 0x%X (rt slot %d)%c",
                             s_d3d.off_rt[last_disp_slot].off, last_disp_slot, 10); }
-              }   /* DLSS upscaling: end of the copy branch */
+              }
             }
             /* Leave the backbuffer bound for the dump/present epilogue. */
             if (cur_rt >= 0) {
@@ -11486,7 +11468,7 @@ skip_dump_consider: ;
     guest_fb_present(fi);
     composite_present(fi);
 #ifdef PS3RECOMP_DLSS
-    if (s_rf_present && rsx_dlss_active()) {   /* DLAA over the finished game image, before the port's overlay */
+    if (s_rf_present && rsx_dlss_active()) {   /* frame generation inputs for the finished game image, before the port's overlay */
         const int dz = zs_find_off(rsx_dlss_exec_zeta(), s_d3d.width, s_d3d.height);
         rsx_dlss_frame_end(s_d3d.cmd_list, s_d3d.render_targets[fi], BBW, BBH,
                            dz >= 0 ? s_zs[dz].res : NULL, dz >= 0 ? (u32)s_zs[dz].st : 0u);
@@ -16310,21 +16292,6 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
         s_bbh = ((u32)((float)height * sc + 0.5f) + 1u) & ~1u;
         if (sc <= 1.0f) { s_bbw = width; s_bbh = height; }
         fprintf(stderr, "[RES] v154 internal resolution %ux%u (RES_SCALE %.2f, guest %ux%u)%c", s_bbw, s_bbh, sc, width, height, 10);
-#ifdef PS3RECOMP_DLSS
-        {   /* DLSS upscaling (DLSS_MODE quality / balanced / performance): the game renders at the mode's share of that
-             * size, never below the PS3's own 720p, and DLSS rebuilds the image at the full size */
-            float rs = sc * rsx_dlss_render_ratio();
-            if (rs < 1.0f) rs = 1.0f;
-            if (rs < sc - 0.001f) {
-                s_outw = s_bbw; s_outh = s_bbh; s_out_scale = sc;
-                s_res_scale = rs;
-                s_bbw = ((u32)((float)width * rs + 0.5f) + 1u) & ~1u;
-                s_bbh = ((u32)((float)height * rs + 0.5f) + 1u) & ~1u;
-                if (rs <= 1.0f) { s_bbw = width; s_bbh = height; }
-                fprintf(stderr, "[RES] DLSS upscaling: rendering %ux%u, output %ux%u%c", s_bbw, s_bbh, s_outw, s_outh, 10);
-            }
-        }
-#endif
     }
     s_d3d.clear_color[0] = 0.0f;
     s_d3d.clear_color[1] = 0.0f;

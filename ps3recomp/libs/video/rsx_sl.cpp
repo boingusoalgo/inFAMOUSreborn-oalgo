@@ -15,6 +15,7 @@
 #include "sl_pcl.h"
 #include "sl_security.h"   /* sl::security::verifyEmbeddedSignature (header only; WinTrust) */
 #include "rsx_sl.h"
+#include "rsx_dlss.h"   /* rsx_fg_choice (FRAME_GEN) */
 
 #pragma comment(lib, "wintrust.lib")
 #pragma comment(lib, "crypt32.lib")
@@ -23,16 +24,19 @@ namespace {
 
 /* ---------------------------------------------------------------- config */
 int s_want = -1;
-int s_uirecomp = 1, s_stats = 0, s_verbose = 0;
+int s_uirecomp = 1, s_stats = 0, s_verbose = 0, s_trace = 0;
+long s_opt_calls = 0, s_on_flips = 0, s_recomp_flips = 0;   /* slDLSSGSetOptions calls since the last stats line */
+int s_trace_left = 0, s_last_nfp = -1; uint32_t s_last_pframe = 0;
+int s_tr_reset = -1; long s_tr_resets = 0, s_tr_frames = 0;   /* reset flag sent with the last frame (1 cut, 2 no camera motion) */
 void cfg()
 {
     if (s_want >= 0) return;
     s_want = 0;
-    const char* e = getenv("DLSS_FG");
-    if (e && *e && *e != '0' && _stricmp(e, "off") != 0) s_want = 1;
-    if ((e = getenv("FSR_FG")) && !_stricmp(e, "dlss")) s_want = 1;
+    if (rsx_fg_choice() == 2) s_want = 1;   /* FRAME_GEN=dlss (rsx_dlss.cpp) */
+    const char* e;
     if ((e = getenv("DLSS_FG_UIRECOMP")) && *e == '0') s_uirecomp = 0;
     if ((e = getenv("DLSS_FG_STATS")) && *e && *e != '0') s_stats = 1;
+    if ((e = getenv("DLSS_FG_TRACE")) && *e && *e != '0') s_trace = s_stats = 1;   /* per-frame DLSS-G state around changes */
     if ((e = getenv("SL_LOG")) && !_stricmp(e, "verbose")) s_verbose = 1;
 }
 
@@ -334,13 +338,34 @@ int invert4(const float* m, float* o)
 }
 
 /* ---------------------------------------------------------------- stats (DLSS_FG_STATS=1) */
+/* whose window has the focus: DLSS-G may present without generating when the game window is not in front */
+const char* fg_ours()
+{
+    HWND f = GetForegroundWindow(); DWORD pid = 0;
+    if (!f) return "none";
+    GetWindowThreadProcessId(f, &pid);
+    return pid == GetCurrentProcessId() ? (IsIconic(f) ? "game (minimized)" : "game") : "other process";
+}
 uint64_t s_st_real = 0, s_st_shown = 0;
 LARGE_INTEGER s_st_t0 = {};
-void stats_tick()
+void stats_tick(uint32_t pframe)
 {
     if (!s_stats || !s_dlssg) return;
     sl::DLSSGState st{};
     if (p_slDLSSGGetState(sl::ViewportHandle(0), st, nullptr) == sl::Result::eOk) s_st_shown += st.numFramesActuallyPresented;
+    if (s_trace) {
+        const int nfp = (int)st.numFramesActuallyPresented;
+        const int jump = s_last_pframe && pframe != s_last_pframe + 1;
+        if (s_trace_left > 0 || nfp != s_last_nfp || jump) {
+            if (s_trace_left > 0) s_trace_left--;
+            fprintf(stderr, "[DLSSG-T] present frame %u (prev %u%s), sim frame %ld, exec frame %u, mode %d, recomp %d, shown %d, status 0x%X, reset %d (%ld of last %ld frames)%c",
+                    pframe, s_last_pframe, jump ? " JUMP" : "", (long)s_sim_frame, s_exec_frame, s_mode_set, s_recomp_set, nfp, (unsigned)st.status,
+                    s_tr_reset, s_tr_resets, s_tr_frames, 10);
+            s_tr_resets = s_tr_frames = 0;
+        }
+        s_last_nfp = nfp;
+    }
+    s_last_pframe = pframe;
     s_st_real++;
     LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t);
     if (!s_st_t0.QuadPart) { s_st_t0 = t; return; }
@@ -357,9 +382,10 @@ void stats_tick()
             n++;
         }
     }
-    fprintf(stderr, "[DLSSG] %.1f s: real %.1f fps, presented %.1f fps, status 0x%X, API errors %ld; Reflex report (%d frames): sim start -> present end %.2f ms, -> GPU render end %.2f ms%c",
+    fprintf(stderr, "[DLSSG] %.1f s: real %.1f fps, presented %.1f fps, status 0x%X, API errors %ld; Reflex report (%d frames): sim start -> present end %.2f ms, -> GPU render end %.2f ms; options set %ld times (on/off %ld, recomposition %ld); foreground window %s%c",
             sec, s_st_real / sec, s_st_shown / sec, (unsigned)st.status, s_api_errors, n,
-            n ? lat_pres / n / 1000.0 : 0.0, n ? lat_gpu / n / 1000.0 : 0.0, 10);
+            n ? lat_pres / n / 1000.0 : 0.0, n ? lat_gpu / n / 1000.0 : 0.0, s_opt_calls, s_on_flips, s_recomp_flips, fg_ours(), 10);
+    s_opt_calls = s_on_flips = s_recomp_flips = 0;
     s_st_real = s_st_shown = 0; s_st_t0 = t;
 }
 
@@ -499,7 +525,7 @@ void rsx_sl_guest_flip(uint32_t seq)
 void rsx_sl_render_start(uint32_t frame) { s_exec_frame = frame; marker(sl::PCLMarker::eRenderSubmitStart, frame); }
 void rsx_sl_render_end(uint32_t frame) { marker(sl::PCLMarker::eRenderSubmitEnd, frame); }
 void rsx_sl_present_start(uint32_t frame) { marker(sl::PCLMarker::ePresentStart, frame); }
-void rsx_sl_present_end(uint32_t frame) { marker(sl::PCLMarker::ePresentEnd, frame); stats_tick(); }
+void rsx_sl_present_end(uint32_t frame) { marker(sl::PCLMarker::ePresentEnd, frame); stats_tick(frame); }
 void rsx_sl_window_message(unsigned msg)
 {
     if (!s_feat || !s_pcl_msg || msg != (unsigned)s_pcl_msg) return;
@@ -537,6 +563,7 @@ void rsx_sl_frame_inputs(ID3D12GraphicsCommandList* cl, const rsx_sl_frame_in* i
     c.cameraMotionIncluded = sl::Boolean::eTrue;
     c.motionVectors3D = sl::Boolean::eFalse;
     c.reset = in->reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    s_tr_reset = in->reset; s_tr_frames++; if (in->reset) s_tr_resets++;
     c.orthographicProjection = sl::Boolean::eFalse;
     c.motionVectorsDilated = sl::Boolean::eFalse;
     c.motionVectorsJittered = sl::Boolean::eFalse;
@@ -585,6 +612,12 @@ int rsx_sl_after_overlay(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb, int 
             static int first = 1;
             if (on && first) { first = 0; fprintf(stderr, "[SL] DLSS frame generation on (2x, HUD-less %s, UI alpha %s, UI recomposition %s)%c",
                                                   s_hudless ? "yes" : "no", ua ? "yes" : "no", recomp ? "on" : "off", 10); }
+        }
+        s_opt_calls++; s_on_flips += on != s_mode_set; s_recomp_flips += recomp != s_recomp_set;
+        if (s_trace) {
+            fprintf(stderr, "[DLSSG-T] options: mode %d -> %d, recomposition %d -> %d (exec frame %u, inputs %d, menu %d, UI alpha %d)%c",
+                    s_mode_set, on, s_recomp_set, recomp, s_exec_frame, s_in_ok, menu, ua, 10);
+            if (on && !s_mode_set) s_trace_left = 120;
         }
         s_mode_set = on; s_recomp_set = recomp;
     }
