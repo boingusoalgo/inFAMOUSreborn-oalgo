@@ -435,7 +435,7 @@ typedef struct {
     u16 uw_w3; u8 uw_mix;   /* v258: display-buffer draws it placed in the world (perspective) in a row / it also draws HUD */
     /* Screen Edges, row-of-nodes programs (uw_record_classify): this frame's HUD pieces of the program (union box, widest
      * piece, count) and the anchor they gave last frame (0 = none: each piece alone) */
-    u32 uw_row_fr; float uw_row_x0, uw_row_x1, uw_row_y0, uw_row_y1, uw_row_maxw; u16 uw_row_n; u8 uw_row_an;
+    u32 uw_row_fr; float uw_row_x0, uw_row_x1, uw_row_y0, uw_row_y1, uw_row_maxw; u16 uw_row_n; u8 uw_row_an; float uw_row_ay0, uw_row_ay1;   /* ay: the band (ndc y) of the row that gave uw_row_an */
 } VPVSEntry;
 /* 2026-10-04: 16 -> 256. inFamous in-world uses far more than 16 VPs; eviction
  * memmoves every slot down, which invalidates EVERY FP PSO keyed on a shifted
@@ -7473,14 +7473,15 @@ static void uw_record_classify(D3D12DrawRecord* dr, const rsx_state* st, int ind
                 /* The energy bar is a ROW of small node quads drawn by a program of its own (three textures per node,
                  * seen at 12 / 34 / 41 / 61 % of the width): alone, the nodes past 40 % would leave the ring. When all
                  * the HUD pieces a program drew last frame are small (<= 10 % wide), lie in one thin band (<= 15 % of
-                 * the height) and the row starts within 12 % of a screen edge, the whole row goes with that edge. */
+                 * the height), there are at least 3 and the row starts within 12 % of a screen edge, the row goes with that edge. */
                 if (ve) {
                     const float b0 = ny0 < -1.0f ? -1.0f : ny0 > 1.0f ? 1.0f : ny0, b1 = ny1 > 1.0f ? 1.0f : ny1 < -1.0f ? -1.0f : ny1;
                     if (ve->uw_row_fr != s_frame_no) {
                         const float ml = ve->uw_row_x0, mr = 1.0f - ve->uw_row_x1;
                         const u8 ra = ve->uw_row_n ? uw_cl_anchor(ve->uw_row_x0, ve->uw_row_x1) : 2;
-                        ve->uw_row_an = (ve->uw_row_n >= 2u && ve->uw_row_maxw <= 0.1f && ve->uw_row_y1 - ve->uw_row_y0 <= 0.3f &&
+                        ve->uw_row_an = (ve->uw_row_n >= 3u && ve->uw_row_maxw <= 0.1f && ve->uw_row_y1 - ve->uw_row_y0 <= 0.3f &&
                                          ra != 2 && (ml < mr ? ml : mr) < 0.12f) ? ra : 0;
+                        ve->uw_row_ay0 = ve->uw_row_y0; ve->uw_row_ay1 = ve->uw_row_y1;
                         ve->uw_row_fr = s_frame_no; ve->uw_row_n = 0; ve->uw_row_maxw = 0.0f;
                         ve->uw_row_x0 = ve->uw_row_y0 = 1e30f; ve->uw_row_x1 = ve->uw_row_y1 = -1e30f;
                     }
@@ -7488,7 +7489,12 @@ static void uw_record_classify(D3D12DrawRecord* dr, const rsx_state* st, int ind
                     if (b0 < ve->uw_row_y0) ve->uw_row_y0 = b0; if (b1 > ve->uw_row_y1) ve->uw_row_y1 = b1;   /* ndc: 0.3 = 15 % */
                     if (fx1 - fx0 > ve->uw_row_maxw) ve->uw_row_maxw = fx1 - fx0;
                     if (ve->uw_row_n < 0xFFFFu) ve->uw_row_n++;
-                    if (ve->uw_row_an) { if (an != ve->uw_row_an) row = 1; an = ve->uw_row_an; }
+                    /* only a small piece inside the row's band joins it (a centre prompt of the text program must not
+                     * follow a label that sits near the edge: hud12 pulled new centre text left for a frame) */
+                    if (ve->uw_row_an && fx1 - fx0 <= 0.1f && b0 >= ve->uw_row_ay0 - 0.04f && b1 <= ve->uw_row_ay1 + 0.04f) {
+                        if (an != ve->uw_row_an) row = 1;
+                        an = ve->uw_row_an;
+                    }
                 }
                 dr->uw_an = an;
             }
