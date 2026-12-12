@@ -7331,38 +7331,51 @@ static int uw_hud_mode(void)
     return g_uw_hud >= 0 ? g_uw_hud : m;
 }
 /* A full-screen overlay (damage / low-health vignette, fades, flashes, menu dimming) must cover the whole width even
- * though it is drawn after the composite: a quad (<= 6 vertices) whose position attribute (slot 0 of the converted
- * vertices) spans the whole screen -- in NDC (-1..1), normalised (0..1) or guest pixels (0..1280 x 0..720). */
+ * though it is drawn after the composite: a draw (<= 4096 vertices) whose position attribute (slot 0 of the converted
+ * vertices) spans the whole screen -- in NDC (-1..1), normalised (0..1) or guest pixels (0..1280 x 0..720).
+ * UW_HUD_SIG=1 logs each distinct display-buffer draw (fp, vertex count) once with that bounding box ([UWSIG]). */
 static int uw_fullscreen_quad(const D3D12DrawRecord* dr)
 {
-    static int on = -1;
-    if (on < 0) { const char* e = getenv("UW_HUD_FS"); on = (e && *e == '0') ? 0 : 1; }
-    if (!on || !dr->is_vp || dr->vertex_count < 3 || dr->vertex_count > 6) return 0;
+    static int on = -1, sig = -1;
+    if (on < 0) { const char* e = getenv("UW_HUD_FS"); on = (e && *e == '0') ? 0 : 1;
+                  e = getenv("UW_HUD_SIG"); sig = (e && *e == '1') ? 1 : 0; }
+    if ((!on && !sig) || !dr->is_vp || dr->vertex_count < 3 || dr->vertex_count > 4096) return 0;
     if (dr->vb_chunk >= VP_MAX_CHUNKS) return 0;   /* VCACHE record: not in the per-frame chunks */
     const unsigned char* vm = s_vpc_map[s_rf_parity][dr->vb_chunk];
     const u32 vstr = (dr->vb_stride >= 16u && dr->vb_stride <= 256u) ? dr->vb_stride : 256u;
     if (!vm || (u64)dr->vb_byte_offset + (u64)dr->vertex_count * vstr > (u64)s_vp_max_verts * 256u) return 0;
     float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f;
     for (u32 k = 0; k < dr->vertex_count; k++) {
-        float v[2]; memcpy(v, vm + dr->vb_byte_offset + (size_t)k * vstr, sizeof v);
+        float v[4]; memcpy(v, vm + dr->vb_byte_offset + (size_t)k * vstr, sizeof v);
         if (!(v[0] == v[0]) || !(v[1] == v[1])) return 0;
         if (v[0] < x0) x0 = v[0]; if (v[0] > x1) x1 = v[0]; if (v[1] < y0) y0 = v[1]; if (v[1] > y1) y1 = v[1];
     }
     const float gw = (float)s_d3d.width, gh = (float)s_d3d.height;
+    int full = 0;
     #define UWN(a, b, t) (fabsf((a) - (b)) <= (t))
-    if (UWN(x0, -1.0f, 0.02f) && UWN(x1, 1.0f, 0.02f) && UWN(y0, -1.0f, 0.02f) && UWN(y1, 1.0f, 0.02f)) return 1;
-    if (UWN(x0, 0.0f, 0.01f) && UWN(x1, 1.0f, 0.01f) && UWN(y0, 0.0f, 0.01f) && UWN(y1, 1.0f, 0.01f)) return 1;
-    if (x0 <= 0.01f * gw && x1 >= 0.99f * gw && y0 <= 0.01f * gh && y1 >= 0.99f * gh && x1 <= 1.05f * gw && y1 <= 1.05f * gh) return 1;
+    if (UWN(x0, -1.0f, 0.02f) && UWN(x1, 1.0f, 0.02f) && UWN(y0, -1.0f, 0.02f) && UWN(y1, 1.0f, 0.02f)) full = 1;
+    else if (UWN(x0, 0.0f, 0.01f) && UWN(x1, 1.0f, 0.01f) && UWN(y0, 0.0f, 0.01f) && UWN(y1, 1.0f, 0.01f)) full = 1;
+    else if (x0 <= 0.01f * gw && x1 >= 0.99f * gw && y0 <= 0.01f * gh && y1 >= 0.99f * gh && x1 <= 1.05f * gw && y1 <= 1.05f * gh) full = 1;
     #undef UWN
-    return 0;
+    if (sig) {
+        static u32 seen[512]; static int nseen = 0;
+        const u32 key = (dr->fp_addr * 2654435761u) ^ dr->vertex_count ^ (dr->tex[0].raw << 7);
+        int found = 0; for (int i = 0; i < nseen; i++) if (seen[i] == key) { found = 1; break; }
+        if (!found && nseen < 512) { seen[nseen++] = key;
+            float v0[4]; memcpy(v0, vm + dr->vb_byte_offset, sizeof v0);
+            fprintf(stderr, "[UWSIG] f%u fp=0x%X n=%u stride=%u blend=%d vs=%d tex0=0x%X %ux%u pos bbox x %.4g..%.4g y %.4g..%.4g v0=(%.4g %.4g %.4g %.4g) -> %s%c",
+                    s_frame_no, dr->fp_addr, dr->vertex_count, vstr, dr->blend, dr->vs_idx, dr->tex[0].raw, dr->tex[0].w, dr->tex[0].h,
+                    x0, x1, y0, y1, v0[0], v0[1], v0[2], v0[3], full && on ? "WIDE" : "pillarbox", 10); }
+    }
+    return on ? full : 0;
 }
 static int uw_scene_wide(const D3D12DrawRecord* dr)
 {
-    if (dr->vertex_count > 6) return 0;
-    for (int u = 0; u < RSX_D3D_TEX_UNITS; u++) {
-        const int rt = dr->tex_rt[u];
-        if (rt >= 0 && s_d3d.off_rt[rt].w == RBW && s_d3d.off_rt[rt].h == RBH) return 1;
-    }
+    if (dr->vertex_count <= 6)
+        for (int u = 0; u < RSX_D3D_TEX_UNITS; u++) {
+            const int rt = dr->tex_rt[u];
+            if (rt >= 0 && s_d3d.off_rt[rt].w == RBW && s_d3d.off_rt[rt].h == RBH) return 1;
+        }
     return uw_fullscreen_quad(dr) ? 2 : 0;
 }
 static void uw_hud_viewport(const D3D12DrawRecord* dr, int used_guest_vp, float tw, D3D12_VIEWPORT* dvp)
