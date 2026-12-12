@@ -613,6 +613,14 @@ static D3D12State s_d3d;
  * attachment allocation and the per-draw viewport already go through. */
 static float s_res_scale = 1.0f;
 static u32   s_bbw = 0, s_bbh = 0;
+/* v258 RESOLUTION=WxH | native (ultrawide): the render size need not be a uniform multiple of 1280x720.
+ * s_res_sx / s_res_sy = per-axis scale of the guest display size (s_res_scale = the larger, kept as the
+ * "scaling on" test for the old code); s_res_on = targets are resized at all. s_uw_k = (output aspect) / (16:9):
+ * > 1 on an ultrawide output -- the guest camera is widened by it (hor+) and the HUD is pillarboxed to the
+ * centre 16:9 (see uw_hud_*). */
+static float s_res_sx = 1.0f, s_res_sy = 1.0f, s_uw_k = 1.0f;
+static int   s_res_on = 0;
+float rsx_output_aspect_k(void) { return s_uw_k; }
 /* RBW x RBH = the internal render size (s_bbw: render targets, depth, the display buffer); BBW x BBH = the swap
  * chain / window / overlay size -- the same (there is no upscaling). */
 #define RBW (s_bbw ? s_bbw : s_d3d.width)
@@ -621,7 +629,7 @@ static u32   s_bbw = 0, s_bbh = 0;
 #define BBH RBH
 static void res_scale_dims(u32* w, u32* h)
 {
-    if (s_res_scale > 1.0f && s_bbw && *w == s_d3d.width && *h == s_d3d.height) { *w = s_bbw; *h = s_bbh; }
+    if (s_res_on && s_bbw && *w == s_d3d.width && *h == s_d3d.height) { *w = s_bbw; *h = s_bbh; }
 }
 #include "rsx_particle_resolution.h"
 static void particle_size(u32* w, u32* h)
@@ -1646,7 +1654,7 @@ static int init_d3d12(u32 width, u32 height)
          * buffer, draws into larger offscreen RTs (wave's 1920x1080 input
          * image) were silently cropped to the window rect. */
         depth_desc.Width              = BBW > 2048 ? BBW : 2048;   /* v154: >= the internal resolution */
-        depth_desc.Height             = BBW > 2048 ? BBW : 2048;
+        depth_desc.Height             = BBH > 2048 ? BBH : 2048;   /* v258: was BBW (square); ultrawide widths made it 5120x5120 */
         depth_desc.DepthOrArraySize   = 1;
         depth_desc.MipLevels          = 1;
         depth_desc.Format             = DXGI_FORMAT_D24_UNORM_S8_UINT;
@@ -4848,7 +4856,7 @@ static ID3D12PipelineState* vp_get_fp_pso_impl(int vs_idx, u32 fp_addr, u32 blen
                     memmove(cb + newlen, ce, tail);
                     memcpy(cb, decl, newlen);
                     /* v154 RES_SCALE: WPOS in guest pixels ("input .position" so the scan does not re-match) */
-                    if (s_res_scale > 1.0f) hlsl_replace_all(hlsl, sizeof hlsl, "input.position", "(input .position * rsx_wscale)");
+                    if (s_res_on) hlsl_replace_all(hlsl, sizeof hlsl, "input.position", "(input .position * rsx_wscale)");
                 } else n = -1;
             } else n = -1;
             { static int _n = 0; if ((_n < 3 && _n++ < 3))
@@ -7308,6 +7316,46 @@ static void lod_scale_tick(void)
  * memdump\\dump_NNN.bin = "PS3MEM01", u64 frame, then records {u32 guest ea, u32 size, bytes} for every
  * committed, readable region of the 4 GB guest window (vm_base). Guest threads keep running while it writes
  * (a ~1 s stall of the render thread only); good enough to locate structures. */
+/* v258 ultrawide HUD: inFamous draws its scene off-screen and composites it onto the display buffer with one
+ * opaque full-screen pass; every later display-buffer draw is HUD, menus, subtitles or a movie frame, laid out
+ * for a 1280x720 screen. On an output wider than 16:9 those draws are pillarboxed into the centre 16:9 box
+ * (uniform scale s_res_sy, centred) so nothing stretches; draws that sample a full-size scene target (the
+ * composite and scene-wide post passes) keep the whole width. UW_HUD=0 stretches everything (old look).
+ * UW_HUD_LOG=<frame>: list that frame's display-buffer draws and how each was classified. */
+static int uw_hud_mode(void)
+{
+    static int m = -1;
+    if (m < 0) { const char* e = getenv("UW_HUD"); m = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "[UWHUD] v258 HUD %s on the %.3f-wide output%c", m ? "pillarboxed to 16:9" : "stretched (UW_HUD=0)", 16.0 / 9.0 * s_uw_k, 10); }
+    return m;
+}
+static int uw_scene_wide(const D3D12DrawRecord* dr)
+{
+    if (dr->vertex_count > 6) return 0;
+    for (int u = 0; u < RSX_D3D_TEX_UNITS; u++) {
+        const int rt = dr->tex_rt[u];
+        if (rt >= 0 && s_d3d.off_rt[rt].w == RBW && s_d3d.off_rt[rt].h == RBH) return 1;
+    }
+    return 0;
+}
+static void uw_hud_viewport(const D3D12DrawRecord* dr, int used_guest_vp, float tw, D3D12_VIEWPORT* dvp)
+{
+    if (!uw_hud_mode()) return;
+    const int wide = uw_scene_wide(dr);
+    { static long long lf = -2; static int nlog = 0;
+      if (lf == -2) { const char* e = getenv("UW_HUD_LOG"); lf = e ? atoll(e) : -1; }
+      if (lf >= 0 && (long long)s_frame_no >= lf && nlog < 400) { nlog++;
+          fprintf(stderr, "[UWHUD] f%u fp=0x%X n=%u blend=%d vp=%s(%u,%u %ux%u) tex0=0x%X rt0=%d %s%c", s_frame_no, dr->fp_addr,
+                  dr->vertex_count, dr->blend, used_guest_vp ? "guest" : "full", dr->vp_x, dr->vp_y, dr->vp_w, dr->vp_h,
+                  dr->tex[0].raw, dr->tex_rt[0], wide ? "WIDE" : "pillarbox", 10); } }
+    if (wide) return;
+    const float k = s_res_sy, bw = (float)s_d3d.width * k, off = (tw - bw) * 0.5f;
+    float gx = 0.0f, gy = 0.0f, gw = (float)s_d3d.width, gh = (float)s_d3d.height;
+    if (used_guest_vp) { gx = (float)dr->vp_x; gy = (float)dr->vp_y; gw = (float)dr->vp_w; gh = (float)dr->vp_h; }
+    dvp->TopLeftX = off + gx * k; dvp->TopLeftY = gy * k;
+    dvp->Width = gw * k;          dvp->Height = gh * k;
+}
+
 static void ps3_guest_memdump_lim(u64 lim);
 static void ps3_guest_memdump(void) { ps3_guest_memdump_lim(0x100000000ull); }
 static void ps3_guest_memdump_lim(u64 lim)
@@ -7568,7 +7616,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
         }
         {   /* v154 rsx_wscale (b1[70]): fragment WPOS -> guest pixels on a RES_SCALE target */
             float wx = 1.0f, wy = 1.0f;
-            if (dr && s_res_scale > 1.0f) {
+            if (dr && s_res_on) {
                 u32 gw0 = dr->rt_off ? dr->rt_w : s_d3d.width, gh0 = dr->rt_off ? dr->rt_h : s_d3d.height;
                 if (!gw0 || !gh0) { gw0 = s_d3d.width; gh0 = s_d3d.height; }
                 u32 pw = gw0, ph = gh0; particle_size(&pw, &ph);
@@ -10955,6 +11003,7 @@ static void render_frame_exec(void)
                             dvp.Width *= sx; dvp.Height *= sy;
                         }
                     } }
+                    if (s_uw_k > 1.0f && dr->rt_off == 0) uw_hud_viewport(dr, used_guest_vp, tw, &dvp);   /* v258 */
                     D3D12_RECT dsc = {(LONG)dvp.TopLeftX, (LONG)dvp.TopLeftY,
                                       (LONG)(dvp.TopLeftX + dvp.Width),
                                       (LONG)(dvp.TopLeftY + dvp.Height)};
@@ -11730,28 +11779,29 @@ skip_dump_consider: ;
          * of the same lists has not). Telling the cull our real resolution restores them. Logs [CULLVP]. */
         static int cv = -1, f8_was = 0, logged = 0; extern uint8_t* vm_base;
         if (cv < 0) { const char* e = getenv("CULL_VP_SCALE"); cv = (e && *e == '0') ? 0 : 1;
-            fprintf(stderr, "[CULLVP] v175 SPU cull viewport scaling %s (RES_SCALE %.0f; F8 toggles)%c", cv ? "ON" : "off", s_res_scale, 10); }
+            fprintf(stderr, "[CULLVP] v175 SPU cull viewport scaling %s (render scale %.2f x %.2f; F8 toggles)%c", cv ? "ON" : "off", s_res_sx, s_res_sy, 10); }
         const int f8 = s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && (GetAsyncKeyState(VK_F8) & 0x8000);
         if (f8 && !f8_was) { cv = !cv; fprintf(stderr, "[CULLVP] F8 -> %s%c", cv ? "ON (cull at render resolution)" : "off (cull at 720p, game default)", 10); }
         f8_was = f8;
-        if (vm_base && s_res_scale > 1.0f) {
+        if (vm_base && s_res_on) {
+            /* v258: per-axis (ultrawide render sizes are not a uniform multiple of 1280x720). The block is
+             * recognised as the game's own values or as the ones we wrote last. */
             uint8_t* b = vm_base + 0x008E40F8u;
-            const float k = cv ? s_res_scale : 1.0f;
-            const u32 w1 = 1280u, h1 = 720u;
+            static u32 lw = 0, lh = 0; static float lv[4];
+            const float kx = cv ? s_res_sx : 1.0f, ky = cv ? s_res_sy : 1.0f;
             u32 w = ((u32)b[0] << 24) | ((u32)b[1] << 16) | ((u32)b[2] << 8) | b[3];
             u32 h = ((u32)b[4] << 24) | ((u32)b[5] << 16) | ((u32)b[6] << 8) | b[7];
             float v[4]; for (int i = 0; i < 4; i++) { u32 x = ((u32)b[0x48 + 4*i] << 24) | ((u32)b[0x49 + 4*i] << 16) | ((u32)b[0x4A + 4*i] << 8) | b[0x4B + 4*i]; memcpy(&v[i], &x, 4); }
-            /* recognise the block in either scale: w/h = 1280x720 * s, offX = scaleX = w/2, scaleY = -h/2, offY = h/2 */
-            const float s0 = (float)w / (float)w1;
-            const int ours = (w * h1 == h * w1) && (s0 == 1.0f || s0 == s_res_scale) &&
-                             v[0] == 640.0f * s0 && v[1] == 640.0f * s0 && v[2] == -360.0f * s0 && v[3] == 360.0f * s0;
-            if (ours && s0 != k) {
-                const u32 nw = (u32)(w1 * k), nh = (u32)(h1 * k);
-                const float nv[4] = { 640.0f * k, 640.0f * k, -360.0f * k, 360.0f * k };
+            const int game = w == 1280u && h == 720u && v[0] == 640.0f && v[1] == 640.0f && v[2] == -360.0f && v[3] == 360.0f;
+            const int mine = lw && w == lw && h == lh && v[0] == lv[0] && v[1] == lv[1] && v[2] == lv[2] && v[3] == lv[3];
+            const u32 nw = (u32)(1280.0f * kx + 0.5f), nh = (u32)(720.0f * ky + 0.5f);
+            const float nv[4] = { 640.0f * kx, 640.0f * kx, -360.0f * ky, 360.0f * ky };
+            if ((game || mine) && (w != nw || h != nh || v[0] != nv[0] || v[2] != nv[2])) {
                 b[0] = nw >> 24; b[1] = nw >> 16; b[2] = nw >> 8; b[3] = nw; b[4] = nh >> 24; b[5] = nh >> 16; b[6] = nh >> 8; b[7] = nh;
                 for (int i = 0; i < 4; i++) { u32 x; memcpy(&x, &nv[i], 4); b[0x48+4*i] = x >> 24; b[0x49+4*i] = x >> 16; b[0x4A+4*i] = x >> 8; b[0x4B+4*i] = x; }
+                lw = nw; lh = nh; memcpy(lv, nv, sizeof lv);
                 if (logged < 12) { logged++; fprintf(stderr, "[CULLVP] viewport block 0x008E40F8: %ux%u -> %ux%u%c", w, h, nw, nh, 10); }
-            } else if (!ours && logged < 12 && logged >= 0) { logged = -1;
+            } else if (!game && !mine && logged < 12 && logged >= 0) { logged = -1;
                 fprintf(stderr, "[CULLVP] block at 0x008E40F8 not recognised (w=%u h=%u %g %g %g %g) -- left alone%c", w, h, v[0], v[1], v[2], v[3], 10); }
         } }
       { static int f5x_was = 0;  /* v231: F5 toggles the LOD_CLASS_SCALE draw distance live */
@@ -16309,16 +16359,37 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     memset(&s_d3d, 0, sizeof(s_d3d));
     s_d3d.width = width;
     s_d3d.height = height;
-    {   /* v154 RES_SCALE */
+    {   /* v154 RES_SCALE; v258 RESOLUTION=WxH | native overrides it (any aspect >= 16:9, e.g. 3440x1440) */
         const char* e = getenv("RES_SCALE");
         float sc = e ? (float)atof(e) : 1.0f;
         if (!(sc >= 1.0f)) sc = 1.0f;
         if (sc > 3.0f) sc = 3.0f;
-        s_res_scale = sc;
-        s_bbw = ((u32)((float)width * sc + 0.5f) + 1u) & ~1u;
-        s_bbh = ((u32)((float)height * sc + 0.5f) + 1u) & ~1u;
-        if (sc <= 1.0f) { s_bbw = width; s_bbh = height; }
-        fprintf(stderr, "[RES] v154 internal resolution %ux%u (RES_SCALE %.2f, guest %ux%u)%c", s_bbw, s_bbh, sc, width, height, 10);
+        u32 W = (u32)((float)width * sc + 0.5f), H = (u32)((float)height * sc + 0.5f);
+        const char* r = getenv("RESOLUTION");
+        if (r && *r) {
+            unsigned rw = 0, rh = 0;
+            if (!_stricmp(r, "native")) {
+                /* the monitor the window opens on (primary); physical pixels, whatever the desktop scaling */
+                DEVMODEA dm; memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm;
+                if (EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dm)) { rw = dm.dmPelsWidth; rh = dm.dmPelsHeight; }
+            } else sscanf(r, "%ux%u", &rw, &rh);
+            if (rw >= 640 && rh >= 360 && rw <= 15360 && rh <= 8640) { W = rw; H = rh; }
+            else fprintf(stderr, "[RES] RESOLUTION=%s not understood -- using RES_SCALE%c", r, 10);
+        }
+        /* narrower than 16:9 (16:10, 4:3): render 16:9 at that width (the window/screen letterboxes or scales) */
+        if ((double)W * height < (double)H * width - 0.5) H = (u32)((double)W * height / width + 0.5);
+        /* never below the PS3's own 720p in either axis */
+        if (H < height) { W = (u32)((double)W * height / H + 0.5); H = height; }
+        if (W < width) W = width;
+        s_bbw = (W + 1u) & ~1u; s_bbh = (H + 1u) & ~1u;
+        s_res_sx = (float)s_bbw / (float)width; s_res_sy = (float)s_bbh / (float)height;
+        s_res_scale = s_res_sx > s_res_sy ? s_res_sx : s_res_sy;
+        s_res_on = s_bbw != width || s_bbh != height;
+        if (!s_res_on) { s_bbw = width; s_bbh = height; s_res_scale = s_res_sx = s_res_sy = 1.0f; }
+        s_uw_k = ((float)s_bbw * (float)height) / ((float)s_bbh * (float)width);
+        if (s_uw_k < 1.0f + 1e-3f) s_uw_k = 1.0f;
+        fprintf(stderr, "[RES] v258 internal resolution %ux%u (scale %.3f x %.3f, aspect %.4f = 16:9 x %.4f, guest %ux%u)%c",
+                s_bbw, s_bbh, s_res_sx, s_res_sy, (double)s_bbw / s_bbh, s_uw_k, width, height, 10);
     }
     s_d3d.clear_color[0] = 0.0f;
     s_d3d.clear_color[1] = 0.0f;

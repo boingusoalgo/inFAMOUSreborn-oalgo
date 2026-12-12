@@ -521,7 +521,12 @@ static MItem s_mi[] = {
     { "UI_FPS_CAP",      "Frame Rate Limit",   0, 6, { "0", "60", "50", "45", "40", "30" }, { "Off", "60 FPS", "50 FPS", "45 FPS", "40 FPS", "30 FPS" } },   /* v209b: Auto removed */
     { "KBM_GLYPHS",      "Button Prompts",     0, 3, { "1", "0", "2" }, { "Automatic", "Controller", "Keyboard & Mouse" } },
     { "PAD_MOUSE_SPEED", "Mouse Speed",        0, 5, { "900", "650", "450", "325", "225" }, { "1 (Slow)", "2", "3", "4", "5 (Fast)" } },
-    { "RES_SCALE",       "Resolution",         1, 5, { "1", "1.5", "2", "2.5", "3" }, { "720p", "1080p", "1440p", "1800p", "2160p (4K)" } },
+    /* v258: RESOLUTION replaces the RES_SCALE row (RES_SCALE still works when RESOLUTION is unset). Wider than 16:9
+     * renders a wider view (hor+); the HUD stays 16:9 in the centre. */
+    { "RESOLUTION",      "Resolution",         1, 11, { "1280x720", "1920x1080", "2560x1440", "3200x1800", "3840x2160",
+                                                        "2560x1080", "3440x1440", "3840x1600", "5120x2160", "5120x1440", "native" },
+                                                      { "1280x720 (16:9)", "1920x1080 (16:9)", "2560x1440 (16:9)", "3200x1800 (16:9)", "3840x2160 (4K)",
+                                                        "2560x1080 (21:9)", "3440x1440 (21:9)", "3840x1600 (21:9)", "5120x2160 (21:9)", "5120x1440 (32:9)", "Native (monitor)" } },
     { "SHADOWS",         "Shadows",            1, 2, { "1", "0" }, { "On", "Off" } },
     { "TEX_ANISO",       "Texture Filtering",  1, 5, { "-1", "0", "4", "8", "16" }, { "Game Default", "Bilinear", "4x Anisotropic", "8x Anisotropic", "16x Anisotropic" } },
     { "TEX_MIPS",        "Mipmaps",            1, 2, { "1", "0" }, { "On", "Off" } },
@@ -552,7 +557,7 @@ static int mi_match(const MItem* m, const char* v)
     if (!v || !*v) return -1;
     for (int i = 0; i < m->n; i++) {
         if (!strcmp(m->val[i], v)) return i;
-        if (!strcmp(m->key, "RES_SCALE") && fabs(atof(m->val[i]) - atof(v)) < 0.01) return i;
+        if (!strcmp(m->key, "RESOLUTION") && !_stricmp(m->val[i], v)) return i;
     }
     return -1;
 }
@@ -583,6 +588,10 @@ static void menu_init(HWND hwnd)
         int k = mi_match(m, getenv(m->key));
         if (k < 0) {   /* not set: show the built-in default */
             if (!strcmp(m->key, "PAD_MOUSE_SPEED")) k = 2;
+            else if (!strcmp(m->key, "RESOLUTION")) {   /* v258: from the older RES_SCALE (launcher default 3 = 4K) */
+                const char* rs = getenv("RES_SCALE"); const double f = rs ? atof(rs) : 1.0;
+                k = f >= 2.99 ? 4 : f >= 2.49 ? 3 : f >= 1.99 ? 2 : f >= 1.49 ? 1 : 0;
+            }
             else if (!strcmp(m->key, "TEX_ANISO")) k = 0;
             else k = 0;
         }
