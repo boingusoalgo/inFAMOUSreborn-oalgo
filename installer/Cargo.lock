@@ -1619,6 +1619,8 @@ version = "0.2.0"
 dependencies = [
  "eframe",
  "rfd",
+ "tiny-skia",
+ "ttf-parser",
  "windows-sys 0.59.0",
 ]
 

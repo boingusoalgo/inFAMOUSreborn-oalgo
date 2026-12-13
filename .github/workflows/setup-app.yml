@@ -31,6 +31,33 @@ jobs:
       - name: Build
         run: cargo build --release --locked
 
+      - name: Test the launcher
+        run: cargo test --release --locked --bin infamous-launch
+
+      # The launcher paints itself, so it can show what it looks like without a screen.
+      - name: Launcher preview
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force preview | Out-Null
+          $dir = (Resolve-Path preview).Path
+          $shots = @(
+            @{ name = "launcher.png"; extra = @() },
+            @{ name = "launcher-list.png"; extra = @("--do", "features:dlss+fsr;click:320,295;move:420,420") },
+            @{ name = "launcher-150.png"; extra = @("--scale", "1.5", "--do", "features:dlss+fsr;move:860,600") }
+          )
+          foreach ($s in $shots) {
+            $out = Join-Path $dir $s.name
+            $a = @("--settings-only", "--cwd", $dir, "--exe", "none.exe", "--screenshot", $out, "--monitor", "3440x1440") + $s.extra
+            $p = Start-Process -FilePath target\release\infamous-launch.exe -ArgumentList $a -Wait -PassThru
+            if ($p.ExitCode -ne 0 -or -not (Test-Path $out)) { throw "launcher --screenshot failed for $($s.name)" }
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: launcher-preview
+          path: installer/preview/*.png
+          if-no-files-found: error
+
       - uses: actions/upload-artifact@v4
         with:
           name: infamous-installer
