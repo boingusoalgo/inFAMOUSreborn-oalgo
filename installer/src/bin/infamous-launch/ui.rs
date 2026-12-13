@@ -153,6 +153,12 @@ pub struct Ui {
     lit_job: Option<std::sync::mpsc::Receiver<Canvas>>,
     frame: Canvas,
     dirty: bool,
+    /// The last frame without the Play button's sparks, kept while they run so that a new set of
+    /// sparks does not repaint the whole window.
+    still: Option<Canvas>,
+    /// Which set of sparks the frame shows, and whether the next set is due.
+    spark_step: u64,
+    spark_due: bool,
     mouse: Option<(f32, f32)>,
     hover: Hit,
     pressed: Hit,
@@ -167,6 +173,11 @@ pub struct Ui {
     /// Lightning flicker and the Play button's sparks; off for screenshots.
     pub animate: bool,
 }
+
+/// How long one set of sparks on the Play button stays (milliseconds).
+const SPARK_MS: u64 = 70;
+/// How far the Play button leans.
+const PLAY_LEAN: f32 = 13.0;
 
 fn px(scale: f32, v: f32) -> u32 {
     (v * scale).round().max(1.0) as u32
@@ -217,6 +228,9 @@ impl Ui {
             lit: None,
             lit_job: None,
             frame: Canvas::new(px(scale, W), px(scale, H), scale),
+            still: None,
+            spark_step: 0,
+            spark_due: false,
             dirty: true,
             mouse: None,
             hover: Hit::None,
@@ -249,6 +263,7 @@ impl Ui {
         self.scale = scale;
         self.base = None;
         self.lit = None;
+        self.still = None;
         self.lit_job = None;
         self.frame = Canvas::new(px(scale, W), px(scale, H), scale);
         self.dirty = true;
@@ -269,7 +284,15 @@ impl Ui {
 
     /// True when the picture has to be painted again.
     pub fn needs_paint(&self) -> bool {
-        self.dirty
+        self.dirty || self.spark_due
+    }
+
+    /// Sparks crawl over the Play button while it is pointed at.
+    fn sparks_on(&self) -> bool {
+        self.animate
+            && self.hover == Hit::Play
+            && self.open.is_none()
+            && (self.pressed == Hit::None || self.pressed == Hit::Play)
     }
 
     // ---- the settings as the window sees them ---------------------------------------------------
@@ -289,6 +312,12 @@ impl Ui {
         self.chosen_res()
             .map(|(w, h)| is_ultrawide(w, h))
             .unwrap_or(false)
+    }
+
+    /// Can this row be changed right now? Not when the build lacks the feature, and HUD Layout
+    /// only on an ultrawide picture.
+    fn usable(&self, sl: &Slot) -> bool {
+        sl.live && (sl.row.key != "UW_HUD" || self.ultrawide())
     }
 
     fn cell_names(row: &'static Row) -> &'static [&'static str] {
@@ -502,7 +531,7 @@ impl Ui {
             if !sl.area.has(p) {
                 continue;
             }
-            if sl.live {
+            if self.usable(sl) {
                 if sl.row.kind == Kind::List && sl.ctrl.has(p) {
                     return Hit::Field(i);
                 }
@@ -560,7 +589,7 @@ impl Ui {
     fn set_value(&mut self, slot: usize, val: usize) {
         let lay = self.lay();
         if let Some(sl) = lay.slots.get(slot) {
-            if sl.live && val < sl.row.vals.len() {
+            if self.usable(sl) && val < sl.row.vals.len() {
                 self.state.cur.insert(sl.row.key, val);
                 self.dirty = true;
             }
@@ -606,7 +635,7 @@ impl Ui {
             }
             Hit::PopBg => {}
             Hit::Row(s) if self.open.is_none() => {
-                if self.lay().slots[s].live {
+                if self.usable(&self.lay().slots[s]) {
                     self.focus = Focus::Row(s);
                 }
             }
@@ -669,7 +698,7 @@ impl Ui {
             .slots
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.live)
+            .filter(|(_, s)| self.usable(s))
             .map(|(i, _)| Focus::Row(i))
             .collect();
         v.push(Focus::Restore);
@@ -793,7 +822,9 @@ impl Ui {
                     self.focus = Focus::Play;
                     return a;
                 }
-                // Enter anywhere else (and Space on Play) starts the game, like a default button
+                // with the focus mark on a setting, Enter and Space leave it alone
+                Focus::Row(_) if self.keys => {}
+                // otherwise Enter (and Space on Play) starts the game, like a default button
                 _ if k == Key::Enter || self.focus == Focus::Play => return self.play(),
                 _ => {}
             },
@@ -825,8 +856,8 @@ impl Ui {
             });
             self.dirty = true;
         }
-        if self.hover == Hit::Play {
-            self.dirty = true;
+        if self.sparks_on() && now / SPARK_MS != self.spark_step {
+            self.spark_due = true;
         }
     }
 
@@ -898,6 +929,16 @@ impl Ui {
             self.lit = Some(Self::paint_lit(self.scale));
         }
         let mut c = std::mem::replace(&mut self.frame, Canvas::new(1, 1, self.scale));
+        let sparks = self.sparks_on();
+        if let (false, true, Some(still)) = (self.dirty, sparks, &self.still) {
+            // only the sparks moved: everything under them is as it was
+            c.copy_from(still);
+            self.paint_sparks(&mut c);
+            self.frame = c;
+            self.spark_step = self.now / SPARK_MS;
+            self.spark_due = false;
+            return self.frame.pm.data();
+        }
         c.copy_from(self.base.as_ref().unwrap());
         if let (true, Some(lit)) = (k > 0.0, &self.lit) {
             // the lit version only differs in the picture at the top
@@ -928,8 +969,23 @@ impl Ui {
             let pop = self.pop(&lay, o.slot);
             self.paint_pop(&mut c, &lay.slots[o.slot], &pop, o.hot);
         }
+        if sparks {
+            match &mut self.still {
+                Some(still) => still.copy_from(&c),
+                None => {
+                    let mut still = Canvas::new(c.pm.width(), c.pm.height(), self.scale);
+                    still.copy_from(&c);
+                    self.still = Some(still);
+                }
+            }
+            self.paint_sparks(&mut c);
+            self.spark_step = self.now / SPARK_MS;
+        } else {
+            self.still = None;
+        }
         self.frame = c;
         self.dirty = false;
+        self.spark_due = false;
         self.frame.pm.data()
     }
 
@@ -942,12 +998,14 @@ impl Ui {
             c.rect(m.x, m.y, m.w, m.h, rgb(0xFFFFFF).a(0.14));
         }
         let (cx, cy) = (m.x + m.w / 2.0, m.y + m.h / 2.0);
+        // a dark line under a light one, so it shows on the bright parts of the sky too
+        c.rect(cx - 6.5, cy + 2.0, 13.0, 4.0, INK.a(0.5));
         c.rect(
             cx - 5.5,
             cy + 3.0,
             11.0,
-            1.4,
-            TEXT.a(if hot(Hit::Min) { 1.0 } else { 0.75 }),
+            2.0,
+            TEXT.a(if hot(Hit::Min) { 1.0 } else { 0.9 }),
         );
         // close
         let m = lay.close;
@@ -955,17 +1013,19 @@ impl Ui {
             c.rect(m.x, m.y, m.w, m.h, RED);
         }
         let (cx, cy) = (m.x + m.w / 2.0, m.y + m.h / 2.0);
-        let col = TEXT.a(if hot(Hit::Close) { 1.0 } else { 0.75 });
-        c.stroke(
-            &polyline(&[(cx - 5.0, cy - 5.0), (cx + 5.0, cy + 5.0)]),
-            1.4,
-            col,
-        );
-        c.stroke(
-            &polyline(&[(cx + 5.0, cy - 5.0), (cx - 5.0, cy + 5.0)]),
-            1.4,
-            col,
-        );
+        let col = TEXT.a(if hot(Hit::Close) { 1.0 } else { 0.9 });
+        let cross = [
+            polyline(&[(cx - 5.0, cy - 5.0), (cx + 5.0, cy + 5.0)]),
+            polyline(&[(cx + 5.0, cy - 5.0), (cx - 5.0, cy + 5.0)]),
+        ];
+        if !hot(Hit::Close) {
+            for l in &cross {
+                c.stroke(l, 3.6, INK.a(0.5));
+            }
+        }
+        for l in &cross {
+            c.stroke(l, 1.6, col);
+        }
         // link
         let l = lay.link;
         let on = hot(Hit::Link);
@@ -992,7 +1052,7 @@ impl Ui {
         let hot = self.row_hot(i);
         let open = self.open.as_ref().map(|o| o.slot) == Some(i);
         // HUD Layout only does something on an ultrawide picture
-        let idle = !sl.live || (sl.row.key == "UW_HUD" && !self.ultrawide());
+        let idle = !self.usable(sl);
         let a = sl.area;
         if hot || focused || open {
             c.fill_grad(
@@ -1574,7 +1634,7 @@ impl Ui {
         let r = lay.play;
         let (hot, down, focus) = state(Hit::Play, Focus::Play);
         let off = if down { 3.0 } else { 0.0 };
-        let lean = 13.0;
+        let lean = PLAY_LEAN;
         let depth = 6.0;
         let back = slant(r.x + depth, r.y + depth, r.w, r.h, lean);
         c.stroke(&back, 4.0, INK);
@@ -1638,22 +1698,27 @@ impl Ui {
                 BLUE_HI,
             );
         }
-        // sparks crawling over the button while it is pointed at
-        if hot && self.animate {
-            let mut rng = Rng::new(self.now / 70 + 1);
-            for _ in 0..3 {
-                let top_edge = rng.chance(0.5);
-                let x0 = rng.range(fx + 6.0, fx + fw - 30.0);
-                let len = rng.range(24.0, 60.0);
-                let y0 = if top_edge { fy - 1.0 } else { fy + fh + 1.0 };
-                let (a, b) = if top_edge {
-                    ((x0 + lean, y0), (x0 + lean + len, y0 - rng.range(1.0, 7.0)))
-                } else {
-                    ((x0, y0), (x0 + len, y0 + rng.range(1.0, 7.0)))
-                };
-                let pts = jagged(&mut rng, a, b, 0.28, 3);
-                draw_bolt(c, &pts, 1.8, 0.5, 0.9);
-            }
+    }
+
+    /// The sparks on the Play button (a new set every SPARK_MS).
+    fn paint_sparks(&self, c: &mut Canvas) {
+        let r = self.lay().play;
+        let off = if self.pressed == Hit::Play { 3.0 } else { 0.0 };
+        let (fx, fy, fw, fh) = (r.x + off, r.y + off, r.w, r.h);
+        let lean = PLAY_LEAN;
+        let mut rng = Rng::new(self.now / SPARK_MS + 1);
+        for _ in 0..3 {
+            let top_edge = rng.chance(0.5);
+            let x0 = rng.range(fx + 6.0, fx + fw - 30.0);
+            let len = rng.range(24.0, 60.0);
+            let y0 = if top_edge { fy - 1.0 } else { fy + fh + 1.0 };
+            let (a, b) = if top_edge {
+                ((x0 + lean, y0), (x0 + lean + len, y0 - rng.range(1.0, 7.0)))
+            } else {
+                ((x0, y0), (x0 + len, y0 + rng.range(1.0, 7.0)))
+            };
+            let pts = jagged(&mut rng, a, b, 0.28, 3);
+            draw_bolt(c, &pts, 1.8, 0.5, 0.9);
         }
     }
 }
@@ -1940,6 +2005,90 @@ mod tests {
         // Esc closes the window, Enter plays
         assert_eq!(u.key(Key::Esc), Act::Close);
         assert_eq!(u.key(Key::Enter), Act::Played);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hud_layout_waits_for_an_ultrawide_picture() {
+        // a 16:9 picture: the row is dimmed, so the keyboard skips it and clicks leave it alone
+        let (mut u, dir) = ui_with("hud169", "RESOLUTION=1920x1080\nUW_HUD=1\n", BOTH);
+        let lay = u.lay();
+        let hud = lay
+            .slots
+            .iter()
+            .position(|s| s.row.key == "UW_HUD")
+            .unwrap();
+        assert!(!u.usable(&lay.slots[hud]));
+        assert!(!u.focus_order(&lay).contains(&Focus::Row(hud)));
+        let c = lay.slots[hud].cells[2];
+        let at = (c.x + c.w / 2.0, c.y + c.h / 2.0);
+        assert_eq!(u.hit(at), Hit::Row(hud));
+        u.mouse_move(at.0, at.1);
+        u.mouse_down(at.0, at.1);
+        u.mouse_up(at.0, at.1);
+        assert_eq!(value(&u, "UW_HUD"), "1");
+        assert_ne!(u.focus, Focus::Row(hud));
+        // its explanation still shows when pointed at
+        assert!(u.hint_text(&lay).1.starts_with("Only used at ultrawide"));
+        let _ = std::fs::remove_dir_all(dir);
+
+        // an ultrawide picture: it works like any other row
+        let (mut u, dir) = ui_with("hud219", "RESOLUTION=3440x1440\nUW_HUD=1\n", BOTH);
+        let lay = u.lay();
+        assert!(u.usable(&lay.slots[hud]));
+        assert!(u.focus_order(&lay).contains(&Focus::Row(hud)));
+        u.mouse_move(at.0, at.1);
+        u.mouse_down(at.0, at.1);
+        u.mouse_up(at.0, at.1);
+        assert_eq!(value(&u, "UW_HUD"), "0");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn enter_on_a_setting_does_not_start_the_game() {
+        let (mut u, dir) = ui_with("enter", "", BOTH);
+        // straight after opening, Enter is Play
+        assert_eq!(u.focus, Focus::Play);
+        // with the focus mark on a setting it is not
+        u.key(Key::Tab);
+        assert_eq!(u.focus, Focus::Row(0));
+        u.key(Key::Right);
+        assert_eq!(u.key(Key::Enter), Act::None);
+        assert_eq!(u.key(Key::Space), Act::None);
+        assert!(!dir.join("settings.ini").exists());
+        // back on Play it is
+        u.key(Key::BackTab);
+        assert_eq!(u.focus, Focus::Play);
+        assert_eq!(u.key(Key::Enter), Act::Played);
+        assert!(dir.join("settings.ini").is_file());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sparks_repaint_matches_a_full_repaint() {
+        let (mut u, dir) = ui_with("sparks", "", BOTH);
+        u.animate = true;
+        u.next_flash = u64::MAX;
+        let p = u.lay().play;
+        u.mouse_move(p.x + p.w / 2.0, p.y + p.h / 2.0);
+        u.tick(10);
+        u.paint();
+        assert!(!u.needs_paint());
+        // same set of sparks: nothing to do; the next set: only the sparks are painted again
+        u.tick(40);
+        assert!(!u.needs_paint());
+        u.tick(10 + 3 * SPARK_MS);
+        assert!(u.needs_paint() && !u.dirty);
+        let quick = u.paint().to_vec();
+        assert!(!u.needs_paint());
+        u.dirty = true;
+        let full = u.paint().to_vec();
+        assert!(quick == full, "sparks-only repaint differs from a full one");
+        // moving off the button drops the sparks
+        u.mouse_move(300.0, 600.0);
+        let off = u.paint().to_vec();
+        assert!(off != full);
+        assert!(u.still.is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

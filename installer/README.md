@@ -96,7 +96,8 @@ target\release\infamous-launch.exe --settings-only --cwd some\folder --screensho
 `--screenshot` paints the window into a PNG without opening it (it also works on Linux and macOS,
 which is how the previews are made); `--scale 1.5` and `--do "click:320,295;move:420,420"` show
 other scalings and states (the steps are listed at the top of `main.rs`). Keys in the window: Tab /
-arrows move, left / right change a setting, Space opens a list, Enter plays, Esc closes.
+arrows move, left / right change a setting, Space opens a list, Esc closes. Enter plays while the
+focus is on Play (where it starts), not while it is on a setting.
 
 Build it (maintainer, after `make-patches`):
 
